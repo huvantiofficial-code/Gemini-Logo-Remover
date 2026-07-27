@@ -1,45 +1,112 @@
 # Gemini Logo & Watermark Remover
 
-A privacy-friendly, browser-only tool for removing the Gemini sparkle mark from an image. The original file never leaves the browser.
+A browser-only tool that removes the Gemini sparkle watermark from an image.
+Nothing is uploaded — decoding, detection, restoration, and export all happen on
+the device.
 
-## What changed
+## The problem this release fixes
 
-The remover now has one conservative automatic path. The former Deep/Force 36/48/96 detection modes, cleanup choices, and enhancement filters were removed because guessing a location could alter clean pixels or make the result worse. When the detector is not confident, the image is left unchanged and the UI reports **No mark found**.
+The previous engine could **stamp a sparkle into a clean image**. It searched a
+short list of hard-coded positions, took the best-scoring one, and — if nothing
+scored well — fell back to "the mark is probably at the standard offset" and
+applied the inverse blend anyway. Running the inverse where there is no mark
+subtracts light in the exact shape of the Gemini glyph, so a clean photo came
+back with a sparkle burned into the corner.
 
-Detection is limited to Gemini's known lower-right placements and the bundled 36, 48, and 96px alpha templates. It uses reverse alpha compositing:
+The engine no longer guesses. A region is only ever modified when it passes
+three independent checks, and every failure path returns the original pixels
+untouched.
+
+## How detection works
+
+Gemini composites its mark with ordinary alpha blending:
 
 ```text
-watermarked = alpha × 255 + (1 − alpha) × original
-original = (watermarked − alpha × 255) / (1 − alpha)
+watermarked = a x 255 + (1 - a) x original
+original    = (watermarked - a x 255) / (1 - a)
 ```
 
-There is no blur, sharpening, forced fallback, or full-image brute-force scan. This keeps clean images untouched and avoids the browser lockups caused by the old deep search.
+The inverse is exact. The difficulty is deciding *whether* and *where* to apply
+it, which is handled in three gates:
 
-## Features
+1. **Structure match.** The image and the alpha template are both reduced to
+   their discrete Laplacian, then correlated. The Laplacian cancels the unknown
+   background, so the score measures the sparkle's *shape* rather than local
+   brightness. This is why a blown-out corner, a lens flare, or a block of white
+   text no longer reads as a watermark.
+2. **Strength fit.** The blend factor is solved for by bisection on the sign of
+   the residual amplitude. A watermarked patch converges to ~1.0; a clean patch
+   converges to ~0 and is rejected. This gate alone kills the old false-positive
+   behaviour.
+3. **Residual proof.** The mark is removed on a scratch buffer and re-scored. If
+   the sparkle structure did not actually disappear, the edit is thrown away.
 
-- Automatic, confidence-gated Gemini mark detection
-- Compare / Before / After preview with touch-friendly slider
-- Responsive desktop, tablet, and mobile UI with a single primary accent
-- Light/dark theme toggle
-- PNG, JPG, WebP, and single-image PDF export
-- Output name, scale, quality, target-size optimization, and drag-and-drop upload
-- No runtime dependencies or external network requests
+Search runs in three escalating stages, and each stage is fully validated before
+the next one is attempted:
 
-## Local test
+| Stage | Covers | Cost |
+| --- | --- | --- |
+| Canonical geometry | Untouched Gemini exports (48/32, 96/64, 96/192) | ~50 ms |
+| Scale ladder | Uniformly resized exports, using Gemini's fixed `margin = size x 2/3` | ~0.3 s |
+| Region sweep | Cropped, padded, or re-composited images | ~0.8 s worst case |
+
+Because the common case exits at stage 1, a normal Gemini image is processed in
+well under a tenth of a second, and only genuinely unusual images pay for the
+wider search. Detection runs in a Web Worker, so the UI never blocks.
+
+There is no inpainting, blurring, sharpening, or "best effort" fallback
+anywhere in the pipeline.
+
+## Testing
 
 ```bash
-python3 scripts/self-test.py
+node scripts/engine-test.mjs
 ```
 
-The dependency-free test validates reverse blending against the bundled alpha templates.
+The suite loads the real `engine.js` detection core in a sandbox (no DOM
+required) and checks both directions:
+
+- **Recall** — canonical 48/96px marks, the newer template variant, resized
+  exports, cropped images, faded marks, and marks buried in noise are all found
+  and restored to within a few units of the ground-truth pixels.
+- **Precision** — clean images must come back **byte-for-byte identical**.
+  Fixtures include a blown-out corner, dense text, a lens flare, pure noise,
+  flat black and white canvases, and an opaque star drawn exactly where the
+  watermark would sit.
+- **Idempotency** — re-processing an already cleaned image is a no-op.
+
+Precision failures are the regressions users describe as "it added a Gemini logo
+to my image", so any false positive fails the build.
+
+## Interface
+
+- Icon-only theme and new-image controls; no status text, confidence
+  percentages, or mode labels anywhere in the UI
+- Before/after comparison built from two stacked `<img>` layers and a CSS
+  `clip-path`, so dragging is composited by the browser and stays smooth on
+  phones and on very large images
+- Drag the divider from anywhere on the image, or use arrow keys / Home / End
+- Zoom control that snaps to the detected watermark region so the result is
+  actually inspectable
+- Flat, square visual system — one hairline rule and deliberate spacing instead
+  of nested rounded cards
+- Settings collapse from a sticky desktop sidebar to a two-column mobile grid
+- Light and dark themes, remembered across visits
+- PNG, JPG, WebP, and single-image PDF export, with scale, quality, and
+  target-size optimisation
+- Paste an image from the clipboard, or drag and drop anywhere
 
 ## Files
 
-- `index.html` — focused single-page UI
-- `style.css` — responsive visual system
-- `app.js` — upload, preview, export, and interaction logic
-- `engine.js` — conservative detection and restoration engine
-- `src/assets/` — captured Gemini alpha-map templates and local font
+| Path | Purpose |
+| --- | --- |
+| `index.html` | Markup and the inline SVG icon sprite |
+| `style.css` | Visual system and responsive layout |
+| `app.js` | Upload, preview, comparison, and export logic |
+| `engine.js` | Detection gates, restoration, and export encoders |
+| `worker.js` | Runs detection off the main thread |
+| `scripts/engine-test.mjs` | Headless recall / precision / idempotency suite |
+| `src/assets/` | Captured alpha templates and the bundled font |
 
 ## License
 
