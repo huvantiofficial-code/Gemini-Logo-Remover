@@ -43,40 +43,11 @@
             <button class="view-btn" type="button" data-view="cleaned" title="After">After</button>
           </div>
           <div class="topbar-actions">
-            <button id="advanced-toggle" class="btn-secondary btn-compact" type="button" aria-expanded="false">Advanced</button>
-            <div id="detect-status" class="detect-status">Ready</div>
+            <div class="detect-status" id="detect-status">Ready</div>
           </div>
         </div>
 
-        <div id="advanced-panel" class="advanced-panel hidden">
-          <div class="control-card">
-            <label class="control-label" for="detect-mode">Detection</label>
-            <select id="detect-mode" class="format-select">
-              <option value="auto">Auto</option>
-              <option value="deep">Deep</option>
-              <option value="force36">Force 36</option>
-              <option value="force48">Force 48</option>
-              <option value="force96">Force 96</option>
-            </select>
-          </div>
-          <div class="control-card">
-            <label class="control-label" for="cleanup-mode">Cleanup</label>
-            <select id="cleanup-mode" class="format-select">
-              <option value="balanced">Balanced</option>
-              <option value="soft">Soft</option>
-              <option value="strong">Strong</option>
-              <option value="off">Off</option>
-            </select>
-          </div>
-          <div class="control-card">
-            <label class="control-label" for="enhance-mode">Enhance</label>
-            <select id="enhance-mode" class="format-select">
-              <option value="none">Off</option>
-              <option value="crisp">Crisp</option>
-              <option value="smooth">Smooth</option>
-            </select>
-          </div>
-        </div>
+        <div class="mode-note" role="note">Automatic detection · only the Gemini mark is changed</div>
 
         <div class="result-viewport">
           <div id="compare-view" class="compare-view active">

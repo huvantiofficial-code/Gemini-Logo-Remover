@@ -576,3 +576,60 @@ main { flex: 1; }
   .slider-handle { width: 28px; }
   .slider-knob { width: 42px; height: 42px; }
 }
+
+/* Focused workspace refinements */
+:root {
+  --accent-rgb: 37, 99, 235;
+  --accent-strong: #1d4ed8;
+}
+[data-theme="dark"] {
+  --accent-rgb: 138, 180, 248;
+  --accent-strong: #a9c7ff;
+}
+
+/* One visual language: status, focus, controls, and actions all use the
+   primary accent instead of unrelated success/warning colours. */
+.brand-icon { background: var(--accent-strong); }
+.detect-status,
+.detect-status[data-state="low"],
+.detect-status[data-state="busy"] {
+  border-color: rgba(var(--accent-rgb), .28);
+  color: var(--accent-strong);
+  background: rgba(var(--accent-rgb), .10);
+}
+.detect-status[data-state="low"] { background: rgba(var(--accent-rgb), .06); }
+.btn-primary { background: var(--accent-strong); }
+.btn-primary:hover { box-shadow: 0 14px 26px rgba(var(--accent-rgb), .24); }
+.view-btn.active { background: var(--accent-strong); }
+.label-after { background: rgba(var(--accent-rgb), .88); }
+.mode-note {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 0 13px;
+  border: 1px solid rgba(var(--accent-rgb), .20);
+  border-radius: var(--radius-sm);
+  color: var(--accent-strong);
+  background: rgba(var(--accent-rgb), .06);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+@media (min-width: 1121px) {
+  .result-actions {
+    grid-template-columns: minmax(220px, 1.5fr) repeat(4, minmax(120px, .75fr));
+  }
+  .download-card { grid-column: 1 / -1; justify-content: flex-end; }
+}
+@media (max-width: 760px) {
+  .mode-note { justify-content: center; text-align: center; }
+}
+@media (max-width: 420px) {
+  .workspace { padding: 8px; }
+  .result-toolbar { gap: 3px; padding: 4px; }
+  .view-btn { font-size: 12px; }
+  .upload-zone { min-height: 360px; }
+  .upload-label { font-size: 25px; }
+  .upload-sub { font-size: 13px; }
+  .download-card { padding: 9px; }
+}
