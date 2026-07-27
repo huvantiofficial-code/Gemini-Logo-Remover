@@ -3,55 +3,88 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Zeminai</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Work+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<title>Gemini Logo & Watermark Remover</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div id="app">
   <header class="header">
-    <div class="logo">
-      <span class="logo-icon">✦</span>
-      <span class="logo-text">Zeminai</span>
+    <div class="brand" aria-label="Gemini Logo & Watermark Remover">
+      <span class="brand-icon">✦</span>
+      <span class="brand-text">Gemini Logo & Watermark Remover</span>
     </div>
-    <nav class="tabs">
-      <button class="tab active" data-tab="remove">Remove</button>
-      <button class="tab" data-tab="add">Add</button>
-    </nav>
+    <div class="header-actions">
+      <button id="theme-toggle" class="btn-secondary btn-compact" type="button" aria-label="Toggle dark mode">Dark</button>
+      <button id="new-image-btn" class="btn-secondary btn-compact hidden" type="button">New image</button>
+    </div>
   </header>
 
   <main>
-    <!-- REMOVE TAB -->
-    <section id="tab-remove" class="tab-content active">
+    <section class="workspace" aria-label="Watermark remover workspace">
       <div id="upload-zone" class="upload-zone">
-        <div class="upload-icon">
-          <svg width="48" height="48" viewBox="0 0 48 48" fill="none"><path d="M24 4L24 32M24 4L16 14M24 4L32 14" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 32V40C4 42.2 5.8 44 8 44H40C42.2 44 44 42.2 44 40V32" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
+        <div class="upload-icon" aria-hidden="true">
+          <svg width="54" height="54" viewBox="0 0 48 48" fill="none"><path d="M24 4L24 32M24 4L16 14M24 4L32 14" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 32V40C4 42.2 5.8 44 8 44H40C42.2 44 44 42.2 44 40V32" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
         </div>
-        <p class="upload-label">Drop image here</p>
-        <p class="upload-sub">or click to browse</p>
+        <p class="upload-label">Upload image</p>
+        <p class="upload-sub">Drag & drop or click to select</p>
         <input type="file" id="file-input" accept="image/png,image/jpeg,image/webp,image/jpg" hidden>
       </div>
 
-      <div id="processing-bar" class="processing-bar hidden">
+      <div id="processing-bar" class="processing-bar hidden" aria-live="polite">
         <div class="processing-fill"></div>
       </div>
 
       <div id="result-area" class="result-area hidden">
-        <div class="result-toolbar">
-          <button class="view-btn active" data-view="compare" title="Before / After">Compare</button>
-          <button class="view-btn" data-view="original" title="Original">Original</button>
-          <button class="view-btn" data-view="cleaned" title="Cleaned">Cleaned</button>
+        <div class="result-topbar">
+          <div class="result-toolbar" aria-label="Preview mode">
+            <button class="view-btn active" type="button" data-view="compare" title="Before / After">Compare</button>
+            <button class="view-btn" type="button" data-view="original" title="Before">Before</button>
+            <button class="view-btn" type="button" data-view="cleaned" title="After">After</button>
+          </div>
+          <div class="topbar-actions">
+            <button id="advanced-toggle" class="btn-secondary btn-compact" type="button" aria-expanded="false">Advanced</button>
+            <div id="detect-status" class="detect-status">Ready</div>
+          </div>
+        </div>
+
+        <div id="advanced-panel" class="advanced-panel hidden">
+          <div class="control-card">
+            <label class="control-label" for="detect-mode">Detection</label>
+            <select id="detect-mode" class="format-select">
+              <option value="auto">Auto</option>
+              <option value="deep">Deep</option>
+              <option value="force36">Force 36</option>
+              <option value="force48">Force 48</option>
+              <option value="force96">Force 96</option>
+            </select>
+          </div>
+          <div class="control-card">
+            <label class="control-label" for="cleanup-mode">Cleanup</label>
+            <select id="cleanup-mode" class="format-select">
+              <option value="balanced">Balanced</option>
+              <option value="soft">Soft</option>
+              <option value="strong">Strong</option>
+              <option value="off">Off</option>
+            </select>
+          </div>
+          <div class="control-card">
+            <label class="control-label" for="enhance-mode">Enhance</label>
+            <select id="enhance-mode" class="format-select">
+              <option value="none">Off</option>
+              <option value="crisp">Crisp</option>
+              <option value="smooth">Smooth</option>
+            </select>
+          </div>
         </div>
 
         <div class="result-viewport">
           <div id="compare-view" class="compare-view active">
             <canvas id="compare-canvas"></canvas>
-            <div id="slider-handle" class="slider-handle">
+            <div id="slider-handle" class="slider-handle" role="slider" aria-label="Before after comparison" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
               <div class="slider-line"></div>
               <div class="slider-knob">
-                <svg width="20" height="20" viewBox="0 0 20 20"><path d="M6 4L6 16M14 4L14 16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="10" cy="10" r="3" fill="currentColor"/></svg>
+                <svg width="22" height="22" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 4L6 16M14 4L14 16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="10" cy="10" r="3" fill="currentColor"/></svg>
               </div>
             </div>
             <span class="label-before">Before</span>
@@ -66,166 +99,65 @@
         </div>
 
         <div class="result-actions">
-          <div class="filename-group">
-            <label class="filename-label" for="download-name">Name</label>
+          <div class="filename-group control-card">
+            <label class="control-label" for="download-name">File name</label>
             <input type="text" id="download-name" class="filename-input" placeholder="image">
+          </div>
+
+          <div class="format-group control-card">
+            <label class="control-label" for="download-format">Format</label>
             <select id="download-format" class="format-select">
+              <option value="auto">Auto</option>
               <option value="png">PNG</option>
               <option value="jpeg">JPG</option>
               <option value="webp">WebP</option>
+              <option value="pdf">PDF</option>
             </select>
           </div>
-          <div class="quality-group" id="quality-group">
-            <label class="quality-label" for="quality-slider">Quality</label>
-            <input type="range" id="quality-slider" min="10" max="100" value="100" class="quality-slider">
+
+          <div class="target-group control-card">
+            <label class="control-label" for="target-size">Target</label>
+            <select id="target-size" class="format-select">
+              <option value="0">None</option>
+              <option value="307200">300 KB</option>
+              <option value="512000">500 KB</option>
+              <option value="1048576">1 MB</option>
+              <option value="2097152">2 MB</option>
+            </select>
+          </div>
+
+          <div class="scale-group control-card">
+            <label class="control-label" for="output-scale">Size</label>
+            <select id="output-scale" class="format-select">
+              <option value="1">Original</option>
+              <option value="0.75">75%</option>
+              <option value="0.5">50%</option>
+              <option value="0.25">25%</option>
+            </select>
+          </div>
+
+          <div class="quality-group control-card" id="quality-group">
+            <label class="control-label" for="quality-slider">Quality</label>
+            <input type="range" id="quality-slider" min="40" max="100" value="100" class="quality-slider">
             <span id="quality-value" class="quality-value">100%</span>
           </div>
-          <div class="size-info" id="size-info"></div>
-          <button id="download-btn" class="btn-primary">Download</button>
-          <button id="optimize-btn" class="btn-secondary">Optimize</button>
+
+          <div class="download-card">
+            <div class="size-info" id="size-info">—</div>
+            <button id="optimize-btn" class="btn-secondary" type="button">Optimize</button>
+            <button id="download-btn" class="btn-primary" type="button">Download</button>
+          </div>
         </div>
       </div>
 
-      <div id="drop-overlay" class="drop-overlay hidden">
+      <div id="drop-overlay" class="drop-overlay">
         <div class="drop-overlay-inner">
-          <svg width="64" height="64" viewBox="0 0 48 48" fill="none"><path d="M24 4L24 32M24 4L16 14M24 4L32 14" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 32V40C4 42.2 5.8 44 8 44H40C42.2 44 44 42.2 44 40V32" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
-          <p>Drop to upload</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- ADD TAB -->
-    <section id="tab-add" class="tab-content hidden">
-      <div id="add-upload-zone" class="upload-zone">
-        <div class="upload-icon">
-          <svg width="48" height="48" viewBox="0 0 48 48" fill="none"><path d="M24 4L24 32M24 4L16 14M24 4L32 14" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 32V40C4 42.2 5.8 44 8 44H40C42.2 44 44 42.2 44 40V32" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
-        </div>
-        <p class="upload-label">Drop image here</p>
-        <p class="upload-sub">or click to browse</p>
-        <input type="file" id="add-file-input" accept="image/png,image/jpeg,image/webp,image/jpg" hidden>
-      </div>
-
-      <div id="add-result-area" class="result-area hidden">
-        <div class="add-viewport">
-          <canvas id="add-preview-canvas"></canvas>
-        </div>
-
-        <div class="add-controls">
-          <div class="wm-type-group">
-            <label class="wm-label">Type</label>
-            <div class="wm-type-btns">
-              <button class="wm-type-btn active" data-wmtype="text">Text</button>
-              <button class="wm-type-btn" data-wmtype="logo">Logo</button>
-            </div>
-          </div>
-
-          <div id="text-wm-options" class="wm-options active">
-            <div class="wm-field">
-              <label for="wm-text">Text</label>
-              <input type="text" id="wm-text" value="Zeminai" maxlength="30">
-            </div>
-            <div class="wm-field">
-              <label for="wm-font-size">Size</label>
-              <input type="range" id="wm-font-size" min="8" max="120" value="24">
-              <span id="wm-font-size-val">24</span>
-            </div>
-            <div class="wm-field">
-              <label for="wm-color">Color</label>
-              <input type="color" id="wm-color" value="#ffffff">
-            </div>
-            <div class="wm-field">
-              <label for="wm-opacity">Opacity</label>
-              <input type="range" id="wm-opacity" min="5" max="100" value="50">
-              <span id="wm-opacity-val">50%</span>
-            </div>
-            <div class="wm-field">
-              <label for="wm-position">Position</label>
-              <select id="wm-position">
-                <option value="bottom-right">Bottom Right</option>
-                <option value="bottom-left">Bottom Left</option>
-                <option value="top-right">Top Right</option>
-                <option value="top-left">Top Left</option>
-                <option value="center">Center</option>
-                <option value="bottom-center">Bottom Center</option>
-                <option value="top-center">Top Center</option>
-              </select>
-            </div>
-            <div class="wm-field">
-              <label for="wm-margin">Margin</label>
-              <input type="range" id="wm-margin" min="0" max="200" value="20">
-              <span id="wm-margin-val">20</span>
-            </div>
-          </div>
-
-          <div id="logo-wm-options" class="wm-options hidden">
-            <div class="wm-field">
-              <label>Logo</label>
-              <button id="logo-upload-btn" class="btn-secondary btn-small">Upload Logo</button>
-              <input type="file" id="logo-file-input" accept="image/*" hidden>
-              <div id="logo-thumb" class="logo-thumb hidden"></div>
-            </div>
-            <div class="wm-field">
-              <label for="logo-scale">Scale</label>
-              <input type="range" id="logo-scale" min="5" max="100" value="30">
-              <span id="logo-scale-val">30%</span>
-            </div>
-            <div class="wm-field">
-              <label for="logo-opacity">Opacity</label>
-              <input type="range" id="logo-opacity" min="5" max="100" value="50">
-              <span id="logo-opacity-val">50%</span>
-            </div>
-            <div class="wm-field">
-              <label for="logo-position">Position</label>
-              <select id="logo-position">
-                <option value="bottom-right">Bottom Right</option>
-                <option value="bottom-left">Bottom Left</option>
-                <option value="top-right">Top Right</option>
-                <option value="top-left">Top Left</option>
-                <option value="center">Center</option>
-                <option value="bottom-center">Bottom Center</option>
-                <option value="top-center">Top Center</option>
-              </select>
-            </div>
-            <div class="wm-field">
-              <label for="logo-margin">Margin</label>
-              <input type="range" id="logo-margin" min="0" max="200" value="20">
-              <span id="logo-margin-val">20</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="result-actions add-download-actions">
-          <div class="filename-group">
-            <label class="filename-label" for="add-download-name">Name</label>
-            <input type="text" id="add-download-name" class="filename-input" placeholder="image">
-            <select id="add-download-format" class="format-select">
-              <option value="png">PNG</option>
-              <option value="jpeg">JPG</option>
-              <option value="webp">WebP</option>
-            </select>
-          </div>
-          <div class="quality-group" id="add-quality-group">
-            <label class="quality-label" for="add-quality-slider">Quality</label>
-            <input type="range" id="add-quality-slider" min="10" max="100" value="100" class="quality-slider">
-            <span id="add-quality-value" class="quality-value">100%</span>
-          </div>
-          <div class="size-info" id="add-size-info"></div>
-          <button id="add-download-btn" class="btn-primary">Download</button>
-        </div>
-      </div>
-
-      <div id="add-drop-overlay" class="drop-overlay hidden">
-        <div class="drop-overlay-inner">
-          <svg width="64" height="64" viewBox="0 0 48 48" fill="none"><path d="M24 4L24 32M24 4L16 14M24 4L32 14" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 32V40C4 42.2 5.8 44 8 44H40C42.2 44 44 42.2 44 40V32" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
-          <p>Drop to upload</p>
+          <svg width="64" height="64" viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M24 4L24 32M24 4L16 14M24 4L32 14" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 32V40C4 42.2 5.8 44 8 44H40C42.2 44 44 42.2 44 40V32" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
+          <p>Drop image</p>
         </div>
       </div>
     </section>
   </main>
-
-  <footer class="footer">
-    <p class="footer-note">100% local. No upload. No server.</p>
-  </footer>
 </div>
 
 <script src="engine.js"></script>
