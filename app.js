@@ -1,11 +1,10 @@
-/* Zeminai – App UI logic */
+/* Gemini Logo & Watermark Remover – UI logic */
 
 (function () {
   'use strict';
 
-  /* ─── DOM refs ─── */
   const $ = id => document.getElementById(id);
-  const tabBtns = document.querySelectorAll('.tab');
+
   const fileInput = $('file-input');
   const uploadZone = $('upload-zone');
   const dropOverlay = $('drop-overlay');
@@ -22,151 +21,175 @@
   const sliderHandle = $('slider-handle');
   const downloadName = $('download-name');
   const downloadFormat = $('download-format');
+  const targetSize = $('target-size');
+  const outputScale = $('output-scale');
   const qualitySlider = $('quality-slider');
   const qualityValue = $('quality-value');
+  const qualityGroup = $('quality-group');
   const sizeInfo = $('size-info');
   const downloadBtn = $('download-btn');
   const optimizeBtn = $('optimize-btn');
-  const qualityGroup = $('quality-group');
+  const newImageBtn = $('new-image-btn');
+  const themeToggle = $('theme-toggle');
+  const detectStatus = $('detect-status');
+  const advancedToggle = $('advanced-toggle');
+  const advancedPanel = $('advanced-panel');
+  const detectMode = $('detect-mode');
+  const cleanupMode = $('cleanup-mode');
+  const enhanceMode = $('enhance-mode');
 
-  /* ADD tab */
-  const addFileInput = $('add-file-input');
-  const addUploadZone = $('add-upload-zone');
-  const addDropOverlay = $('add-drop-overlay');
-  const addResultArea = $('add-result-area');
-  const addPreviewCanvas = $('add-preview-canvas');
-  const wmTypeBtns = document.querySelectorAll('.wm-type-btn');
-  const textWmOptions = $('text-wm-options');
-  const logoWmOptions = $('logo-wm-options');
-  const wmText = $('wm-text');
-  const wmFontSize = $('wm-font-size');
-  const wmFontSizeVal = $('wm-font-size-val');
-  const wmColor = $('wm-color');
-  const wmOpacity = $('wm-opacity');
-  const wmOpacityVal = $('wm-opacity-val');
-  const wmPosition = $('wm-position');
-  const wmMargin = $('wm-margin');
-  const wmMarginVal = $('wm-margin-val');
-  const logoFileInput = $('logo-file-input');
-  const logoUploadBtn = $('logo-upload-btn');
-  const logoThumb = $('logo-thumb');
-  const logoScale = $('logo-scale');
-  const logoScaleVal = $('logo-scale-val');
-  const logoOpacity = $('logo-opacity');
-  const logoOpacityVal = $('logo-opacity-val');
-  const logoPosition = $('logo-position');
-  const logoMargin = $('logo-margin');
-  const logoMarginVal = $('logo-margin-val');
-  const addDownloadName = $('add-download-name');
-  const addDownloadFormat = $('add-download-format');
-  const addQualitySlider = $('add-quality-slider');
-  const addQualityValue = $('add-quality-value');
-  const addSizeInfo = $('add-size-info');
-  const addDownloadBtn = $('add-download-btn');
-
-  /* ─── State ─── */
-  let removeState = { originalCanvas: null, cleanedCanvas: null, width: 0, height: 0 };
-  let addState = { originalImage: null, watermarkedImage: null, logoImage: null, width: 0, height: 0 };
+  let removeState = { originalCanvas: null, cleanedCanvas: null, width: 0, height: 0, detection: null };
+  let currentFile = null;
   let sliderPos = 0.5;
   let isDragging = false;
+  let sizeInfoToken = 0;
+  let reprocessTimer = 0;
+  let activeProcessId = 0;
 
-  /* ─── Tabs ─── */
-  tabBtns.forEach(btn => {
-    btn.addEventListener('click', () => {
-      tabBtns.forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      document.querySelectorAll('.tab-content').forEach(tc => tc.classList.remove('active'));
-      const target = $('tab-' + btn.dataset.tab);
-      if (target) target.classList.add('active');
-    });
+  viewBtns.forEach(btn => btn.addEventListener('click', () => setView(btn.dataset.view)));
+  themeToggle.addEventListener('click', toggleTheme);
+  syncThemeButton();
+
+  function toggleTheme() {
+    const root = document.documentElement;
+    const isDark = root.dataset.theme === 'dark' || (!root.dataset.theme && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    root.dataset.theme = isDark ? 'light' : 'dark';
+    syncThemeButton();
+  }
+
+  function syncThemeButton() {
+    const isDark = document.documentElement.dataset.theme === 'dark' || (!document.documentElement.dataset.theme && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    themeToggle.textContent = isDark ? 'Light' : 'Dark';
+  }
+
+  function setView(view) {
+    viewBtns.forEach(b => b.classList.toggle('active', b.dataset.view === view));
+    compareView.classList.toggle('hidden', view !== 'compare');
+    originalView.classList.toggle('hidden', view !== 'original');
+    cleanedView.classList.toggle('hidden', view !== 'cleaned');
+  }
+
+  advancedToggle.addEventListener('click', () => {
+    const isOpen = !advancedPanel.classList.contains('hidden');
+    advancedPanel.classList.toggle('hidden', isOpen);
+    advancedToggle.setAttribute('aria-expanded', String(!isOpen));
   });
 
-  /* ─── View toggle ─── */
-  viewBtns.forEach(btn => {
-    btn.addEventListener('click', () => {
-      viewBtns.forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      compareView.classList.add('hidden');
-      originalView.classList.add('hidden');
-      cleanedView.classList.add('hidden');
-      const v = btn.dataset.view;
-      if (v === 'compare') compareView.classList.remove('hidden');
-      else if (v === 'original') originalView.classList.remove('hidden');
-      else if (v === 'cleaned') cleanedView.classList.remove('hidden');
-    });
-  });
-
-  /* ─── Drag & Drop ─── */
-  function setupDropZone(zone, overlay, input, handler) {
-    zone.addEventListener('click', () => input.click());
-
-    zone.addEventListener('dragover', e => { e.preventDefault(); zone.classList.add('drag-over'); });
-    zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
-    zone.addEventListener('drop', e => {
+  function setupDropZone() {
+    uploadZone.addEventListener('click', () => fileInput.click());
+    uploadZone.addEventListener('dragover', e => {
       e.preventDefault();
-      zone.classList.remove('drag-over');
-      overlay.classList.remove('visible');
-      if (e.dataTransfer.files.length) handler(e.dataTransfer.files[0]);
+      uploadZone.classList.add('drag-over');
+    });
+    uploadZone.addEventListener('dragleave', () => uploadZone.classList.remove('drag-over'));
+    uploadZone.addEventListener('drop', e => {
+      e.preventDefault();
+      uploadZone.classList.remove('drag-over');
+      dropOverlay.classList.remove('visible');
+      if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
+    });
+    fileInput.addEventListener('change', () => {
+      if (fileInput.files.length) handleFile(fileInput.files[0]);
+      fileInput.value = '';
     });
 
-    input.addEventListener('change', () => {
-      if (input.files.length) handler(input.files[0]);
-      input.value = '';
+    document.addEventListener('dragover', e => e.preventDefault());
+    document.addEventListener('dragenter', e => {
+      e.preventDefault();
+      dropOverlay.classList.add('visible');
+    });
+    document.addEventListener('dragleave', e => {
+      if (e.relatedTarget === null || !document.contains(e.relatedTarget)) {
+        dropOverlay.classList.remove('visible');
+      }
+    });
+    document.addEventListener('drop', e => {
+      e.preventDefault();
+      dropOverlay.classList.remove('visible');
     });
   }
 
-  setupDropZone(uploadZone, dropOverlay, fileInput, handleRemoveFile);
-  setupDropZone(addUploadZone, addDropOverlay, addFileInput, handleAddFile);
+  setupDropZone();
 
-  /* Global drop */
-  document.addEventListener('dragover', e => e.preventDefault());
-  document.addEventListener('dragenter', e => {
-    e.preventDefault();
-    const active = document.querySelector('.tab-content.active');
-    const ov = active === $('tab-remove') ? dropOverlay : addDropOverlay;
-    ov.classList.add('visible');
-  });
-  document.addEventListener('dragleave', e => {
-    if (e.relatedTarget === null || !document.contains(e.relatedTarget)) {
-      dropOverlay.classList.remove('visible');
-      addDropOverlay.classList.remove('visible');
-    }
-  });
-  document.addEventListener('drop', e => {
-    e.preventDefault();
-    dropOverlay.classList.remove('visible');
-    addDropOverlay.classList.remove('visible');
-  });
-
-  /* ─── REMOVE: Process ─── */
-  async function handleRemoveFile(file) {
+  async function handleFile(file) {
     if (!file.type.match(/^image\//)) return;
+    currentFile = file;
+    downloadName.value = cleanBaseName(file.name);
+    await runProcessing({ initial: true });
+  }
 
-    uploadZone.style.display = 'none';
+  async function runProcessing({ initial = false } = {}) {
+    if (!currentFile) return;
+    const processId = ++activeProcessId;
+
+    if (initial) {
+      resetCanvases();
+      uploadZone.style.display = 'none';
+      newImageBtn.classList.add('hidden');
+      resultArea.classList.add('hidden');
+    }
+
     processingBar.classList.remove('hidden');
-    processingFill.style.width = '30%';
+    detectStatus.textContent = 'Processing';
+    detectStatus.dataset.state = 'busy';
+    processingFill.style.width = initial ? '18%' : '35%';
 
     try {
-      const result = await processImage(file);
+      await raf();
+      processingFill.style.width = detectMode.value === 'deep' ? '62%' : '50%';
+      const result = await processImage(currentFile, getProcessOptions());
+      if (processId !== activeProcessId) return;
+
       removeState = result;
       processingFill.style.width = '100%';
+      await delay(initial ? 160 : 80);
+      if (processId !== activeProcessId) return;
 
-      setTimeout(() => {
-        processingBar.classList.add('hidden');
-        resultArea.classList.remove('hidden');
+      processingBar.classList.add('hidden');
+      resultArea.classList.remove('hidden');
+      newImageBtn.classList.remove('hidden');
 
-        drawOriginalCanvas(result.originalCanvas);
-        drawCleanedCanvas(result.cleanedCanvas || result.originalCanvas);
-        drawComparison(sliderPos);
-
-        downloadName.value = file.name.replace(/\.[^.]+$/, '');
-        updateSizeInfo();
-      }, 200);
+      drawOriginalCanvas(result.originalCanvas);
+      drawCleanedCanvas(result.cleanedCanvas || result.originalCanvas);
+      drawComparison(sliderPos);
+      setView('compare');
+      renderDetectionStatus(result.detection);
+      showQualityFor(downloadFormat.value);
+      await updateSizeInfo();
     } catch (e) {
       console.error(e);
+      if (processId !== activeProcessId) return;
       processingBar.classList.add('hidden');
       uploadZone.style.display = '';
+      newImageBtn.classList.add('hidden');
+      detectStatus.textContent = 'Error';
+      detectStatus.dataset.state = 'low';
     }
+  }
+
+  function getProcessOptions() {
+    return {
+      mode: detectMode.value,
+      cleanup: cleanupMode.value,
+      enhance: enhanceMode.value
+    };
+  }
+
+  function scheduleReprocess() {
+    if (!currentFile) return;
+    clearTimeout(reprocessTimer);
+    reprocessTimer = setTimeout(() => runProcessing({ initial: false }), 220);
+  }
+
+  [detectMode, cleanupMode, enhanceMode].forEach(el => el.addEventListener('change', scheduleReprocess));
+
+  function resetCanvases() {
+    [compareCanvas, originalCanvas, cleanedCanvas].forEach(canvas => {
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      canvas.width = 0;
+      canvas.height = 0;
+    });
   }
 
   function drawOriginalCanvas(src) {
@@ -182,6 +205,7 @@
   }
 
   function drawComparison(pos) {
+    if (!removeState.originalCanvas || !removeState.cleanedCanvas) return;
     const w = removeState.width;
     const h = removeState.height;
     compareCanvas.width = w;
@@ -192,32 +216,37 @@
     const splitX = Math.round(w * pos);
     ctx.drawImage(removeState.cleanedCanvas, splitX, 0, w - splitX, h, splitX, 0, w - splitX, h);
 
-    /* Position slider */
-    const container = compareView;
-    const displayWidth = container.offsetWidth;
-    const handleLeft = displayWidth * pos;
-    sliderHandle.style.left = handleLeft + 'px';
+    sliderHandle.style.left = (compareView.clientWidth * pos) + 'px';
+    sliderHandle.setAttribute('aria-valuenow', Math.round(pos * 100));
   }
 
-  /* ─── Slider ─── */
-  sliderHandle.addEventListener('pointerdown', e => {
-    isDragging = true;
-    sliderHandle.setPointerCapture(e.pointerId);
-  });
-
-  sliderHandle.addEventListener('pointermove', e => {
-    if (!isDragging) return;
+  function updateSliderFromEvent(e) {
     const rect = compareView.getBoundingClientRect();
     let pos = (e.clientX - rect.left) / rect.width;
     pos = Math.max(0.02, Math.min(0.98, pos));
     sliderPos = pos;
     drawComparison(pos);
-  });
+  }
 
+  sliderHandle.addEventListener('pointerdown', e => {
+    isDragging = true;
+    sliderHandle.setPointerCapture(e.pointerId);
+    updateSliderFromEvent(e);
+  });
+  sliderHandle.addEventListener('pointermove', e => {
+    if (isDragging) updateSliderFromEvent(e);
+  });
   sliderHandle.addEventListener('pointerup', () => isDragging = false);
   sliderHandle.addEventListener('pointercancel', () => isDragging = false);
+  sliderHandle.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    sliderPos += e.key === 'ArrowRight' ? 0.04 : -0.04;
+    sliderPos = Math.max(0.02, Math.min(0.98, sliderPos));
+    drawComparison(sliderPos);
+  });
+  window.addEventListener('resize', () => drawComparison(sliderPos));
 
-  /* ─── Quality & format ─── */
   qualitySlider.addEventListener('input', () => {
     qualityValue.textContent = qualitySlider.value + '%';
     updateSizeInfo();
@@ -228,257 +257,233 @@
     updateSizeInfo();
   });
 
+  [outputScale, targetSize].forEach(el => el.addEventListener('change', updateSizeInfo));
+
   function showQualityFor(format) {
-    if (format === 'png') qualityGroup.classList.add('hidden');
-    else qualityGroup.classList.remove('hidden');
+    qualityGroup.classList.toggle('hidden', format === 'png');
   }
 
   async function updateSizeInfo() {
     if (!removeState.cleanedCanvas) return;
-    const fmt = downloadFormat.value;
-    const q = parseInt(qualitySlider.value) / 100;
+    const token = ++sizeInfoToken;
+    sizeInfo.textContent = '…';
+
     try {
-      const blob = await canvasToBlob(removeState.cleanedCanvas, fmt, q);
-      sizeInfo.textContent = formatBytes(blob.size);
-    } catch { sizeInfo.textContent = ''; }
-    showQualityFor(fmt);
+      const { blob } = await buildExportBlob();
+      if (token !== sizeInfoToken) return;
+      const target = parseInt(targetSize.value, 10);
+      sizeInfo.textContent = target > 0
+        ? `${formatBytes(blob.size)} / ${formatBytes(target)}`
+        : formatBytes(blob.size);
+      sizeInfo.dataset.state = target > 0 && blob.size > target ? 'warn' : 'ok';
+    } catch {
+      if (token === sizeInfoToken) sizeInfo.textContent = '—';
+    }
   }
 
-  /* ─── Download ─── */
+  async function buildExportBlob() {
+    const fmt = downloadFormat.value;
+    const q = parseInt(qualitySlider.value, 10) / 100;
+    const exportCanvas = getExportCanvas(removeState.cleanedCanvas, parseFloat(outputScale.value));
+
+    if (fmt === 'auto') {
+      return chooseBestRasterBlob(exportCanvas, q);
+    }
+
+    const blob = await canvasToBlob(exportCanvas, fmt, q);
+    return { blob, format: formatFromBlob(blob, fmt) };
+  }
+
+  async function chooseBestRasterBlob(canvas, quality) {
+    const pngPromise = canvasToBlob(canvas, 'png', quality).then(blob => ({ blob, format: 'png' }));
+    const jpegPromise = canvasToBlob(canvas, 'jpeg', quality).then(blob => ({ blob, format: 'jpeg' }));
+    const webpPromise = canvasToBlob(canvas, 'webp', quality).then(blob => ({ blob, format: formatFromBlob(blob, 'webp') }));
+    const candidates = await Promise.all([webpPromise, jpegPromise, pngPromise]);
+
+    return candidates
+      .filter(candidate => candidate.blob && candidate.blob.size > 0)
+      .sort((a, b) => a.blob.size - b.blob.size)[0];
+  }
+
   downloadBtn.addEventListener('click', async () => {
     if (!removeState.cleanedCanvas) return;
-    const fmt = downloadFormat.value;
-    const q = parseInt(qualitySlider.value) / 100;
-    const blob = await canvasToBlob(removeState.cleanedCanvas, fmt, q);
-    const ext = fmt === 'jpeg' ? '.jpg' : fmt === 'webp' ? '.webp' : '.png';
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = downloadName.value.trim() || 'image' + ext;
-    a.click();
-    URL.revokeObjectURL(a.href);
+    const { blob, format } = await buildExportBlob();
+    triggerDownload(blob, buildDownloadName(downloadName.value, extensionFor(format)));
   });
 
-  /* ─── Optimize ─── */
   optimizeBtn.addEventListener('click', async () => {
     if (!removeState.cleanedCanvas) return;
-    const fmt = downloadFormat.value;
+    optimizeBtn.disabled = true;
+    optimizeBtn.textContent = 'Optimizing';
 
-    /* Find optimal quality that gives < target size without visible loss */
-    const q = parseInt(qualitySlider.value);
-    for (let tryQ = q; tryQ >= 50; tryQ -= 5) {
-      const blob = await canvasToBlob(removeState.cleanedCanvas, fmt, tryQ / 100);
-      if (blob.size < (await canvasToBlob(removeState.cleanedCanvas, fmt, q / 100)).size * 0.85) {
-        qualitySlider.value = tryQ;
-        qualityValue.textContent = tryQ + '%';
-        updateSizeInfo();
-        return;
-      }
-    }
-  });
-
-  /* ─── ADD WATERMARK ─── */
-  wmTypeBtns.forEach(btn => {
-    btn.addEventListener('click', () => {
-      wmTypeBtns.forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      const type = btn.dataset.wmtype;
-      textWmOptions.classList.toggle('active', type === 'text');
-      textWmOptions.classList.toggle('hidden', type !== 'text');
-      logoWmOptions.classList.toggle('active', type === 'logo');
-      logoWmOptions.classList.toggle('hidden', type !== 'logo');
-      renderAddPreview();
-    });
-  });
-
-  logoUploadBtn.addEventListener('click', () => logoFileInput.click());
-  logoFileInput.addEventListener('change', () => {
-    const f = logoFileInput.files[0];
-    if (!f) return;
-    const img = new Image();
-    img.src = URL.createObjectURL(f);
-    img.onload = () => {
-      addState.logoImage = img;
-      logoThumb.innerHTML = '';
-      const thumbImg = document.createElement('img');
-      thumbImg.src = img.src;
-      logoThumb.appendChild(thumbImg);
-      logoThumb.classList.remove('hidden');
-      renderAddPreview();
-    };
-  });
-
-  /* Range value displays */
-  const rangeDisplays = [
-    [wmFontSize, wmFontSizeVal],
-    [wmOpacity, wmOpacityVal, '%'],
-    [wmMargin, wmMarginVal],
-    [logoScale, logoScaleVal, '%'],
-    [logoOpacity, logoOpacityVal, '%'],
-    [logoMargin, logoMarginVal],
-  ];
-  rangeDisplays.forEach(([input, display, suffix]) => {
-    input.addEventListener('input', () => {
-      display.textContent = input.value + (suffix || '');
-      renderAddPreview();
-    });
-  });
-
-  [wmText, wmColor, wmPosition].forEach(el => {
-    el.addEventListener('input', renderAddPreview);
-  });
-  [logoPosition].forEach(el => {
-    el.addEventListener('input', renderAddPreview);
-  });
-
-  addQualitySlider.addEventListener('input', () => {
-    addQualityValue.textContent = addQualitySlider.value + '%';
-    updateAddSizeInfo();
-  });
-  addDownloadFormat.addEventListener('change', () => {
-    updateAddSizeInfo();
-    showAddQualityFor(addDownloadFormat.value);
-  });
-
-  function showAddQualityFor(format) {
-    const grp = $('add-quality-group');
-    if (format === 'png') grp.classList.add('hidden');
-    else grp.classList.remove('hidden');
-  }
-
-  function handleAddFile(file) {
-    if (!file.type.match(/^image\//)) return;
-    const img = new Image();
-    img.src = URL.createObjectURL(file);
-    img.onload = () => {
-      addState.originalImage = img;
-      addState.width = img.width;
-      addState.height = img.height;
-      addUploadZone.style.display = 'none';
-      addResultArea.classList.remove('hidden');
-      addDownloadName.value = file.name.replace(/\.[^.]+$/, '');
-      renderAddPreview();
-      updateAddSizeInfo();
-    };
-  }
-
-  function renderAddPreview() {
-    if (!addState.originalImage) return;
-    const img = addState.originalImage;
-    const canvas = addPreviewCanvas;
-    canvas.width = img.width;
-    canvas.height = img.height;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(img, 0, 0);
-
-    const activeType = document.querySelector('.wm-type-btn.active').dataset.wmtype;
-
-    if (activeType === 'text') {
-      addTextWatermark(ctx);
-    } else {
-      addLogoWatermark(ctx);
-    }
-
-    addState.watermarkedImage = canvas;
-  }
-
-  function calcPosition(w, h, pos, margin) {
-    const positions = {
-      'bottom-right':  { x: w - margin, y: h - margin, align: 'right',  vAlign: 'bottom' },
-      'bottom-left':   { x: margin,     y: h - margin, align: 'left',   vAlign: 'bottom' },
-      'top-right':     { x: w - margin, y: margin,     align: 'right',  vAlign: 'top' },
-      'top-left':      { x: margin,     y: margin,     align: 'left',   vAlign: 'top' },
-      'center':        { x: w / 2,     y: h / 2,      align: 'center', vAlign: 'middle' },
-      'bottom-center': { x: w / 2,     y: h - margin,  align: 'center', vAlign: 'bottom' },
-      'top-center':    { x: w / 2,     y: margin,      align: 'center', vAlign: 'top' },
-    };
-    return positions[pos] || positions['bottom-right'];
-  }
-
-  function addTextWatermark(ctx) {
-    const text = wmText.value || 'Zeminai';
-    const fontSize = parseInt(wmFontSize.value);
-    const color = wmColor.value;
-    const opacity = parseInt(wmOpacity.value) / 100;
-    const position = wmPosition.value;
-    const margin = parseInt(wmMargin.value);
-    const w = ctx.canvas.width;
-    const h = ctx.canvas.height;
-
-    ctx.save();
-    ctx.globalAlpha = opacity;
-    ctx.font = `600 ${fontSize}px 'Work Sans', sans-serif`;
-    ctx.fillStyle = color;
-
-    const pos = calcPosition(w, h, position, margin);
-    const metrics = ctx.measureText(text);
-    const textW = metrics.width;
-    const textH = fontSize;
-
-    let tx = pos.x;
-    let ty = pos.y;
-
-    if (pos.align === 'right')  tx -= textW;
-    if (pos.align === 'center') tx -= textW / 2;
-    if (pos.vAlign === 'bottom') ty -= textH;
-    if (pos.vAlign === 'middle') ty -= textH / 2;
-
-    ctx.fillText(text, tx, ty);
-    ctx.restore();
-  }
-
-  function addLogoWatermark(ctx) {
-    if (!addState.logoImage) return;
-    const scale = parseInt(logoScale.value) / 100;
-    const opacity = parseInt(logoOpacity.value) / 100;
-    const position = logoPosition.value;
-    const margin = parseInt(logoMargin.value);
-    const w = ctx.canvas.width;
-    const h = ctx.canvas.height;
-    const logoImg = addState.logoImage;
-
-    /* Scale logo relative to image width */
-    const maxDim = w * scale;
-    const ratio = logoImg.width / logoImg.height;
-    let lw, lh;
-    if (ratio > 1) { lw = maxDim; lh = maxDim / ratio; }
-    else { lh = maxDim; lw = maxDim * ratio; }
-
-    const pos = calcPosition(w, h, position, margin);
-    let lx = pos.x;
-    let ly = pos.y;
-
-    if (pos.align === 'right')  lx -= lw;
-    if (pos.align === 'center') lx -= lw / 2;
-    if (pos.vAlign === 'bottom') ly -= lh;
-    if (pos.vAlign === 'middle') ly -= lh / 2;
-
-    ctx.save();
-    ctx.globalAlpha = opacity;
-    ctx.drawImage(logoImg, lx, ly, lw, lh);
-    ctx.restore();
-  }
-
-  async function updateAddSizeInfo() {
-    if (!addState.watermarkedImage) return;
-    const fmt = addDownloadFormat.value;
-    const q = parseInt(addQualitySlider.value) / 100;
     try {
-      const blob = await canvasToBlob(addState.watermarkedImage, fmt, q);
-      addSizeInfo.textContent = formatBytes(blob.size);
-    } catch { addSizeInfo.textContent = ''; }
-  }
+      const target = parseInt(targetSize.value, 10);
+      const selected = downloadFormat.value;
 
-  addDownloadBtn.addEventListener('click', async () => {
-    if (!addState.watermarkedImage) return;
-    const fmt = addDownloadFormat.value;
-    const q = parseInt(addQualitySlider.value) / 100;
-    const blob = await canvasToBlob(addState.watermarkedImage, fmt, q);
-    const ext = fmt === 'jpeg' ? '.jpg' : fmt === 'webp' ? '.webp' : '.png';
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = addDownloadName.value.trim() || 'image' + ext;
-    a.click();
-    URL.revokeObjectURL(a.href);
+      if (target > 0) {
+        const formats = selected === 'pdf'
+          ? ['pdf']
+          : selected === 'jpeg' || selected === 'webp'
+            ? [selected]
+            : ['webp', 'jpeg'];
+        const best = await findBestTargetSettings(formats, target);
+        if (best) {
+          downloadFormat.value = best.format;
+          outputScale.value = String(best.scale);
+          qualitySlider.value = String(best.quality);
+          qualityValue.textContent = best.quality + '%';
+          showQualityFor(best.format);
+        }
+      } else if (selected === 'pdf') {
+        qualitySlider.value = String(Math.min(92, parseInt(qualitySlider.value, 10)));
+        qualityValue.textContent = qualitySlider.value + '%';
+      } else {
+        const best = await findSmallestPremiumSetting();
+        downloadFormat.value = best.format;
+        outputScale.value = String(best.scale);
+        qualitySlider.value = String(best.quality);
+        qualityValue.textContent = best.quality + '%';
+        showQualityFor(best.format);
+      }
+
+      await updateSizeInfo();
+    } finally {
+      optimizeBtn.disabled = false;
+      optimizeBtn.textContent = 'Optimize';
+    }
   });
 
+  async function findSmallestPremiumSetting() {
+    const currentScale = parseFloat(outputScale.value);
+    const scales = [currentScale, 0.75, 0.5, 0.25]
+      .filter((scale, index, arr) => scale <= currentScale + 0.001 && arr.indexOf(scale) === index);
+    const quality = Math.min(92, Math.max(84, parseInt(qualitySlider.value, 10) - 4));
+    let best = null;
+
+    for (const scale of scales) {
+      const canvas = getExportCanvas(removeState.cleanedCanvas, scale);
+      for (const format of ['webp', 'jpeg']) {
+        const blob = await canvasToBlob(canvas, format, quality / 100);
+        const actualFormat = formatFromBlob(blob, format);
+        const candidate = { format: actualFormat, scale, quality, size: blob.size };
+        if (!best || candidate.size < best.size) best = candidate;
+      }
+      if (scale === currentScale && best) break;
+    }
+
+    return best || { format: 'webp', scale: currentScale, quality };
+  }
+
+  async function findBestTargetSettings(formats, targetBytes) {
+    const currentScale = parseFloat(outputScale.value);
+    const scales = [1, 0.75, 0.5, 0.25].filter(scale => scale <= currentScale + 0.001);
+    let globalBest = null;
+
+    for (const scale of scales) {
+      const canvas = getExportCanvas(removeState.cleanedCanvas, scale);
+
+      for (const format of formats) {
+        let lo = 40;
+        let hi = 100;
+        let best = null;
+
+        for (let i = 0; i < 7; i++) {
+          const q = Math.round((lo + hi) / 2);
+          const blob = await canvasToBlob(canvas, format, q / 100);
+          const actualFormat = formatFromBlob(blob, format);
+          if (blob.size <= targetBytes) {
+            best = { format: actualFormat, scale, quality: q, size: blob.size };
+            lo = q + 1;
+          } else {
+            hi = q - 1;
+          }
+        }
+
+        if (best && (!globalBest || best.quality > globalBest.quality || (best.quality === globalBest.quality && best.size < globalBest.size))) {
+          globalBest = best;
+        }
+      }
+
+      if (globalBest && globalBest.quality >= 82) return globalBest;
+    }
+
+    return globalBest;
+  }
+
+  newImageBtn.addEventListener('click', () => {
+    currentFile = null;
+    removeState = { originalCanvas: null, cleanedCanvas: null, width: 0, height: 0, detection: null };
+    resetCanvases();
+    resultArea.classList.add('hidden');
+    uploadZone.style.display = '';
+    newImageBtn.classList.add('hidden');
+    processingBar.classList.add('hidden');
+    detectStatus.textContent = 'Ready';
+    detectStatus.dataset.state = 'ok';
+    sizeInfo.textContent = '—';
+  });
+
+  function renderDetectionStatus(detection) {
+    if (!detection) {
+      detectStatus.textContent = 'Processed';
+      detectStatus.dataset.state = 'ok';
+      return;
+    }
+
+    const size = detection.logoSize ? `${detection.logoSize}px` : '';
+    const confidence = Math.round((detection.confidence || 0) * 100);
+    const tier = detection.deep ? 'Deep' : detection.fallback ? 'Forced' : 'Detected';
+    detectStatus.textContent = `${tier} ${size} · ${confidence}%`;
+    detectStatus.dataset.state = confidence >= 50 ? 'ok' : 'low';
+  }
+
+  function getExportCanvas(sourceCanvas, scale) {
+    if (!scale || Math.abs(scale - 1) < 0.001) return sourceCanvas;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(sourceCanvas.width * scale));
+    canvas.height = Math.max(1, Math.round(sourceCanvas.height * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(sourceCanvas, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  }
+
+  function triggerDownload(blob, filename) {
+    const a = document.createElement('a');
+    const url = URL.createObjectURL(blob);
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function cleanBaseName(name) {
+    return (name || 'image').replace(/\.[^.]+$/, '').trim() || 'image';
+  }
+
+  function buildDownloadName(name, ext) {
+    const base = cleanBaseName(name).replace(/[\\/:*?"<>|]+/g, '-');
+    return base.toLowerCase().endsWith(ext) ? base : base + ext;
+  }
+
+  function formatFromBlob(blob, requestedFormat) {
+    if (blob && blob.type === 'image/jpeg') return 'jpeg';
+    if (blob && blob.type === 'image/webp') return 'webp';
+    if (blob && blob.type === 'application/pdf') return 'pdf';
+    if (blob && blob.type === 'image/png') return 'png';
+    return requestedFormat === 'auto' ? 'png' : requestedFormat;
+  }
+
+  function extensionFor(format) {
+    if (format === 'jpeg') return '.jpg';
+    if (format === 'webp') return '.webp';
+    if (format === 'pdf') return '.pdf';
+    return '.png';
+  }
+
+  function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+  function raf() { return new Promise(resolve => requestAnimationFrame(resolve)); }
 })();
