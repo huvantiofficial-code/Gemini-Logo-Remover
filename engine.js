@@ -139,77 +139,47 @@ function standardWatermarkForSize(width, height) {
 }
 
 function buildCandidateSizes(width, height, mode = 'auto') {
-  const maxLogo = Math.max(24, Math.min(176, Math.floor(Math.min(width, height) * 0.2)));
+  // Gemini marks use a small, documented set of raster templates. Searching a
+  // handful of known sizes is both faster and safer than trying arbitrary sizes.
   const standard = standardWatermarkForSize(width, height).logoSize;
-  const ratioSize = clamp(Math.round((Math.min(width, height) * GEMINI_RATIO) / 4) * 4, 24, maxLogo);
-
-  if (mode === 'force36') return [36].filter(size => size < width && size < height);
-  if (mode === 'force48') return [48].filter(size => size < width && size < height);
-  if (mode === 'force96') return [96].filter(size => size < width && size < height);
-
-  const seeds = mode === 'deep'
-    ? [standard, standard === 96 ? 48 : 96, ratioSize, ratioSize - 24, ratioSize - 16, ratioSize - 8, ratioSize + 8, ratioSize + 16, ratioSize + 24, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 80, 88, 96, 112, 128, 144, 160]
-    : [standard, standard === 96 ? 48 : 96, ratioSize, ratioSize - 16, ratioSize + 16, 32, 36, 40, 48, 64, 72, 80, 96, 112, 128];
-
-  return [...new Set(seeds
-    .map(size => Math.round(size))
-    .filter(size => size >= 24 && size <= maxLogo && size < width && size < height))]
+  return [...new Set([standard, 48, 36, 96])]
+    .filter(size => size < width && size < height)
     .sort((a, b) => Math.abs(a - standard) - Math.abs(b - standard));
 }
 
 function findWatermarkCandidate(imageData, options = {}) {
   const { width, height } = imageData;
-  const mode = options.mode || 'auto';
-  const sizes = buildCandidateSizes(width, height, mode);
+  const sizes = buildCandidateSizes(width, height, 'auto');
   let best = null;
 
+  // The logo is generated in the lower-right safe area. Keep the search local
+  // to the known placements; a full-image search creates false positives on
+  // bright UI elements, faces, text, and highlights.
   for (const logoSize of sizes) {
-    const alphaMap = getAlphaMap(logoSize);
-    if (!alphaMap) continue;
-
-    const estimatedMargin = Math.round(logoSize * 2 / 3);
-    const expectedX = width - estimatedMargin - logoSize;
-    const expectedY = height - estimatedMargin - logoSize;
-    if (expectedX < 0 || expectedY < 0) continue;
-
-    const searchRadius = mode === 'deep'
-      ? Math.max(logoSize, Math.round(Math.min(width, height) * 0.045))
-      : logoSize >= 96 ? 44 : logoSize >= 64 ? 34 : 26;
-
-    const candidate = searchBestPosition(imageData, alphaMap, expectedX, expectedY, searchRadius);
-    if (!best || candidate.score > best.score) best = candidate;
-  }
-
-  for (const config of buildKnownGeometryCandidates(width, height, mode)) {
-    const alphaMap = getAlphaMap(config.logoSize, config.variant);
-    if (!alphaMap) continue;
-    const expectedX = width - config.marginRight - config.logoSize;
-    const expectedY = height - config.marginBottom - config.logoSize;
-    if (expectedX < 0 || expectedY < 0) continue;
-    const radius = config.exact ? 3 : mode === 'deep' ? Math.max(18, Math.round(config.logoSize * 0.55)) : 12;
-    const candidate = searchBestPosition(imageData, alphaMap, expectedX, expectedY, radius);
-    candidate.variant = config.variant || 'default';
-    if (!best || candidate.score > best.score) best = candidate;
-  }
-
-  const shouldDeepSearch = mode === 'deep' || mode === 'force36' || mode === 'force48' || mode === 'force96' || !best || confidenceFromScore(best.score) < 0.5;
-  if (shouldDeepSearch) {
-    const deepBest = searchBottomRightRegion(imageData, sizes, mode);
-    if (deepBest && (!best || deepBest.score > best.score || mode === 'deep')) {
-      best = deepBest;
-      best.deep = true;
+    const margins = logoSize >= 96 ? [64, 192] : logoSize === 36 ? [96] : [32, 96];
+    for (const margin of margins) {
+      const alphaMap = getAlphaMap(logoSize, logoSize === 96 && margin === 192 ? 'new96' : 'default');
+      if (!alphaMap) continue;
+      const expectedX = width - margin - logoSize;
+      const expectedY = height - margin - logoSize;
+      if (expectedX < 0 || expectedY < 0) continue;
+      const radius = Math.max(6, Math.round(logoSize * 0.42));
+      const candidate = searchBestPosition(imageData, alphaMap, expectedX, expectedY, radius);
+      if (!best || candidate.score > best.score) best = candidate;
     }
   }
 
-  if (!best) return buildFallbackCandidate(width, height, 0);
-
+  if (!best) return buildSkippedCandidate();
   best.confidence = confidenceFromScore(best.score);
 
-  if (best.confidence < 0.18 && mode === 'auto') {
-    return buildFallbackCandidate(width, height, best.score);
-  }
-
+  // Never mutate an image on a guess. This is the important difference from
+  // the old forced fallback, which put an artificial mark into clean images.
+  if (best.confidence < 0.32) return buildSkippedCandidate(best.score);
   return best;
+}
+
+function buildSkippedCandidate(score = 0) {
+  return { skipped: true, score, confidence: confidenceFromScore(score) };
 }
 
 function buildKnownGeometryCandidates(width, height, mode) {
@@ -413,7 +383,7 @@ function confidenceFromScore(score) {
 }
 
 function removeWatermarkFromImageData(imageData, candidate, options = {}) {
-  if (!candidate || !candidate.alphaMap) return;
+  if (!candidate || candidate.skipped || !candidate.alphaMap) return;
 
   const { alphaMap, x, y } = candidate;
   const data = imageData.data;
@@ -444,9 +414,8 @@ function removeWatermarkFromImageData(imageData, candidate, options = {}) {
     }
   }
 
-  if (options.cleanup !== 'off') {
-    refineRestoredPatch(imageData, source, candidate, options.cleanup || 'balanced');
-  }
+  // Do not blur or hallucinate pixels around the mark. Exact reverse alpha
+  // compositing preserves the source image and is safer than post-processing.
 }
 
 function refineRestoredPatch(imageData, originalData, candidate, cleanupMode) {

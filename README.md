@@ -1,70 +1,45 @@
 # Gemini Logo & Watermark Remover
 
-A browser-based tool for removing the visible Gemini sparkle logo/watermark from images with reverse alpha blending.
+A privacy-friendly, browser-only tool for removing the Gemini sparkle mark from an image. The original file never leaves the browser.
 
-## Current feature set
+## What changed
 
-- Correct UI name: **Gemini Logo & Watermark Remover**
-- Focused remover workflow with no Add/Remove confusion
-- Clean responsive interface for desktop, tablet, and mobile
-- Local Work Sans font with no runtime font request
-- Light and dark theme toggle
-- Compare / Before / After preview with draggable slider
-- Standard and deep Gemini logo detection
-- Force 36px / 48px / 96px recovery modes for difficult images
-- Added Gemini V2 36px alpha template and newer 96px large-margin template
-- Cleanup modes: Soft, Balanced, Strong, Off
-- Optional output enhancement: Crisp or Smooth
-- Export as Auto, PNG, JPG, WebP, or high-quality single-image PDF
-- Auto export picks the smallest browser-supported raster format
-- Rename output file before download
-- Resize output to Original, 75%, 50%, or 25%
-- Quality control for JPG, WebP, and PDF
-- Target-size optimization for 300 KB, 500 KB, 1 MB, and 2 MB downloads
-- Built-in CSP meta policy and no external runtime dependencies
-- Dependency-free synthetic self-test script
+The remover now has one conservative automatic path. The former Deep/Force 36/48/96 detection modes, cleanup choices, and enhancement filters were removed because guessing a location could alter clean pixels or make the result worse. When the detector is not confident, the image is left unchanged and the UI reports **No mark found**.
 
-## Detection and restoration
-
-Gemini's visible logo watermark is applied with alpha compositing:
+Detection is limited to Gemini's known lower-right placements and the bundled 36, 48, and 96px alpha templates. It uses reverse alpha compositing:
 
 ```text
 watermarked = alpha × 255 + (1 − alpha) × original
-```
-
-The remover uses the captured Gemini alpha maps in `src/assets/bg_48.png` and `src/assets/bg_96.png`, detects the likely logo position, then reverses the formula:
-
-```text
 original = (watermarked − alpha × 255) / (1 − alpha)
 ```
 
-The advanced detector combines known Gemini geometry with local anchor search and an optional deeper bottom-right search. This improves results on compressed, resized, or slightly unclear images while keeping the default path fast.
+There is no blur, sharpening, forced fallback, or full-image brute-force scan. This keeps clean images untouched and avoids the browser lockups caused by the old deep search.
 
-## Resources
+## Features
 
-- `bg_48.png` / `bg_96.png`: standard Gemini alpha templates
-- `bg_36_v2.bin`: Gemini V2 small-logo alpha template
-- `bg_96_20260520.png`: newer 96px large-margin template
+- Automatic, confidence-gated Gemini mark detection
+- Compare / Before / After preview with touch-friendly slider
+- Responsive desktop, tablet, and mobile UI with a single primary accent
+- Light/dark theme toggle
+- PNG, JPG, WebP, and single-image PDF export
+- Output name, scale, quality, target-size optimization, and drag-and-drop upload
+- No runtime dependencies or external network requests
 
-The additional templates are MIT-licensed reference assets from PlayerYK/GeminiWatermarkRemover.
-
-## Local audit
-
-Run the dependency-free synthetic asset/removal test:
+## Local test
 
 ```bash
 python3 scripts/self-test.py
 ```
 
-The script generates controlled watermarked images for the 48px, 96px, 36px V2, and newer 96px templates, removes them, and reports patch error metrics.
+The dependency-free test validates reverse blending against the bundled alpha templates.
 
 ## Files
 
-- `index.html` — single-page UI
-- `style.css` — responsive minimal interface
-- `app.js` — upload, preview, export, PDF, and optimization controls
-- `engine.js` — watermark detection, cleanup, enhancement, export engine
-- `src/assets/bg_48.png`, `src/assets/bg_96.png` — Gemini alpha-map templates
+- `index.html` — focused single-page UI
+- `style.css` — responsive visual system
+- `app.js` — upload, preview, export, and interaction logic
+- `engine.js` — conservative detection and restoration engine
+- `src/assets/` — captured Gemini alpha-map templates and local font
 
 ## License
 

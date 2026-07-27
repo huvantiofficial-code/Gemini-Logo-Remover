@@ -32,11 +32,6 @@
   const newImageBtn = $('new-image-btn');
   const themeToggle = $('theme-toggle');
   const detectStatus = $('detect-status');
-  const advancedToggle = $('advanced-toggle');
-  const advancedPanel = $('advanced-panel');
-  const detectMode = $('detect-mode');
-  const cleanupMode = $('cleanup-mode');
-  const enhanceMode = $('enhance-mode');
 
   let removeState = { originalCanvas: null, cleanedCanvas: null, width: 0, height: 0, detection: null };
   let currentFile = null;
@@ -68,12 +63,6 @@
     originalView.classList.toggle('hidden', view !== 'original');
     cleanedView.classList.toggle('hidden', view !== 'cleaned');
   }
-
-  advancedToggle.addEventListener('click', () => {
-    const isOpen = !advancedPanel.classList.contains('hidden');
-    advancedPanel.classList.toggle('hidden', isOpen);
-    advancedToggle.setAttribute('aria-expanded', String(!isOpen));
-  });
 
   function setupDropZone() {
     uploadZone.addEventListener('click', () => fileInput.click());
@@ -136,7 +125,7 @@
 
     try {
       await raf();
-      processingFill.style.width = detectMode.value === 'deep' ? '62%' : '50%';
+      processingFill.style.width = '50%';
       const result = await processImage(currentFile, getProcessOptions());
       if (processId !== activeProcessId) return;
 
@@ -168,11 +157,9 @@
   }
 
   function getProcessOptions() {
-    return {
-      mode: detectMode.value,
-      cleanup: cleanupMode.value,
-      enhance: enhanceMode.value
-    };
+    // Keep the removal path deliberately conservative. There are no user-selectable
+    // heuristics: a low-confidence match is left untouched rather than guessed.
+    return { mode: 'auto', cleanup: 'balanced', enhance: 'none' };
   }
 
   function scheduleReprocess() {
@@ -181,7 +168,6 @@
     reprocessTimer = setTimeout(() => runProcessing({ initial: false }), 220);
   }
 
-  [detectMode, cleanupMode, enhanceMode].forEach(el => el.addEventListener('change', scheduleReprocess));
 
   function resetCanvases() {
     [compareCanvas, originalCanvas, cleanedCanvas].forEach(canvas => {
@@ -432,8 +418,12 @@
 
     const size = detection.logoSize ? `${detection.logoSize}px` : '';
     const confidence = Math.round((detection.confidence || 0) * 100);
-    const tier = detection.deep ? 'Deep' : detection.fallback ? 'Forced' : 'Detected';
-    detectStatus.textContent = `${tier} ${size} · ${confidence}%`;
+    if (detection.skipped) {
+      detectStatus.textContent = 'No mark found · image unchanged';
+      detectStatus.dataset.state = 'low';
+      return;
+    }
+    detectStatus.textContent = `Gemini mark removed · ${confidence}%`;
     detectStatus.dataset.state = confidence >= 50 ? 'ok' : 'low';
   }
 
