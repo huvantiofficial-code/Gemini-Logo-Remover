@@ -1,4 +1,10 @@
-/* Gemini Logo & Watermark Remover – UI logic */
+/* Gemini Watermark Remover — UI layer.
+ *
+ * The interface deliberately reports nothing about detection. Earlier versions
+ * printed "Gemini mark removed · 99%", "Automatic detection", and similar
+ * copy; that is internal telemetry, not something a user needs to read. The
+ * before/after comparison is the only honest report, so it is the only one.
+ */
 
 (function () {
   'use strict';
@@ -8,472 +14,533 @@
   const fileInput = $('file-input');
   const uploadZone = $('upload-zone');
   const dropOverlay = $('drop-overlay');
-  const processingBar = $('processing-bar');
-  const processingFill = processingBar.querySelector('.processing-fill');
-  const resultArea = $('result-area');
-  const viewBtns = document.querySelectorAll('.view-btn');
-  const compareView = $('compare-view');
-  const originalView = $('original-view');
-  const cleanedView = $('cleaned-view');
-  const compareCanvas = $('compare-canvas');
-  const originalCanvas = $('original-canvas');
-  const cleanedCanvas = $('cleaned-canvas');
-  const sliderHandle = $('slider-handle');
+  const progress = $('progress');
+  const progressFill = progress.querySelector('.progress-fill');
+  const result = $('result');
+
+  const viewerStage = $('viewer-stage');
+  const paneCompare = $('pane-compare');
+  const paneSingle = $('pane-single');
+  const imgBase = $('img-base');
+  const imgTop = $('img-top');
+  const imgSingle = $('img-single');
+  const handle = $('handle');
+  const segs = [...document.querySelectorAll('.seg')];
+  const zoomBtn = $('zoom-btn');
+
   const downloadName = $('download-name');
   const downloadFormat = $('download-format');
   const targetSize = $('target-size');
   const outputScale = $('output-scale');
   const qualitySlider = $('quality-slider');
   const qualityValue = $('quality-value');
-  const qualityGroup = $('quality-group');
+  const qualityField = $('quality-field');
   const sizeInfo = $('size-info');
   const downloadBtn = $('download-btn');
   const optimizeBtn = $('optimize-btn');
   const newImageBtn = $('new-image-btn');
   const themeToggle = $('theme-toggle');
-  const detectStatus = $('detect-status');
 
-  let removeState = { originalCanvas: null, cleanedCanvas: null, width: 0, height: 0, detection: null };
-  let currentFile = null;
-  let sliderPos = 0.5;
-  let isDragging = false;
-  let sizeInfoToken = 0;
-  let reprocessTimer = 0;
-  let activeProcessId = 0;
+  const state = {
+    originalCanvas: null,
+    cleanedCanvas: null,
+    width: 0,
+    height: 0,
+    detection: null,
+    file: null,
+    urls: [],
+    split: 0.5,
+    view: 'compare',
+    zoomed: false,
+    job: 0,
+    sizeToken: 0
+  };
 
-  viewBtns.forEach(btn => btn.addEventListener('click', () => setView(btn.dataset.view)));
-  themeToggle.addEventListener('click', toggleTheme);
-  syncThemeButton();
+  /* ------------------------------------------------------------ Theme */
 
-  function toggleTheme() {
-    const root = document.documentElement;
-    const isDark = root.dataset.theme === 'dark' || (!root.dataset.theme && window.matchMedia('(prefers-color-scheme: dark)').matches);
-    root.dataset.theme = isDark ? 'light' : 'dark';
-    syncThemeButton();
+  const THEME_KEY = 'gwr-theme';
+
+  function prefersDark() {
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
   }
 
-  function syncThemeButton() {
-    const isDark = document.documentElement.dataset.theme === 'dark' || (!document.documentElement.dataset.theme && window.matchMedia('(prefers-color-scheme: dark)').matches);
-    themeToggle.textContent = isDark ? 'Light' : 'Dark';
+  function isDark() {
+    const t = document.documentElement.dataset.theme;
+    return t ? t === 'dark' : prefersDark();
   }
 
-  function setView(view) {
-    viewBtns.forEach(b => b.classList.toggle('active', b.dataset.view === view));
-    compareView.classList.toggle('hidden', view !== 'compare');
-    originalView.classList.toggle('hidden', view !== 'original');
-    cleanedView.classList.toggle('hidden', view !== 'cleaned');
+  function applyTheme(theme) {
+    if (theme) document.documentElement.dataset.theme = theme;
+    themeToggle.setAttribute('aria-pressed', String(isDark()));
   }
 
-  function setupDropZone() {
-    uploadZone.addEventListener('click', () => fileInput.click());
-    uploadZone.addEventListener('dragover', e => {
-      e.preventDefault();
-      uploadZone.classList.add('drag-over');
-    });
-    uploadZone.addEventListener('dragleave', () => uploadZone.classList.remove('drag-over'));
-    uploadZone.addEventListener('drop', e => {
-      e.preventDefault();
-      uploadZone.classList.remove('drag-over');
-      dropOverlay.classList.remove('visible');
-      if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
-    });
-    fileInput.addEventListener('change', () => {
-      if (fileInput.files.length) handleFile(fileInput.files[0]);
-      fileInput.value = '';
-    });
-
-    document.addEventListener('dragover', e => e.preventDefault());
-    document.addEventListener('dragenter', e => {
-      e.preventDefault();
-      dropOverlay.classList.add('visible');
-    });
-    document.addEventListener('dragleave', e => {
-      if (e.relatedTarget === null || !document.contains(e.relatedTarget)) {
-        dropOverlay.classList.remove('visible');
-      }
-    });
-    document.addEventListener('drop', e => {
-      e.preventDefault();
-      dropOverlay.classList.remove('visible');
-    });
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === 'dark' || saved === 'light') applyTheme(saved);
+    else applyTheme(null);
+  } catch (_) {
+    applyTheme(null);
   }
 
-  setupDropZone();
+  themeToggle.addEventListener('click', () => {
+    const next = isDark() ? 'light' : 'dark';
+    applyTheme(next);
+    try { localStorage.setItem(THEME_KEY, next); } catch (_) { /* ignore */ }
+  });
+
+  /* ------------------------------------------------------------ Upload */
+
+  uploadZone.addEventListener('click', () => fileInput.click());
+  uploadZone.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); }
+  });
+
+  fileInput.addEventListener('change', () => {
+    if (fileInput.files && fileInput.files[0]) handleFile(fileInput.files[0]);
+    fileInput.value = '';
+  });
+
+  let dragDepth = 0;
+
+  function showOverlay(show) {
+    dropOverlay.classList.toggle('is-visible', show);
+    uploadZone.classList.toggle('is-active', show && !state.file);
+  }
+
+  window.addEventListener('dragenter', e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth++;
+    showOverlay(true);
+  });
+
+  window.addEventListener('dragover', e => {
+    if (hasFiles(e)) e.preventDefault();
+  });
+
+  window.addEventListener('dragleave', e => {
+    if (!hasFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) showOverlay(false);
+  });
+
+  window.addEventListener('drop', e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    showOverlay(false);
+    const file = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) handleFile(file);
+  });
+
+  function hasFiles(e) {
+    return e.dataTransfer && [...(e.dataTransfer.types || [])].includes('Files');
+  }
+
+  document.addEventListener('paste', e => {
+    const item = [...(e.clipboardData ? e.clipboardData.files : [])][0];
+    if (item && item.type.startsWith('image/')) handleFile(item);
+  });
+
+  /* ----------------------------------------------------------- Process */
 
   async function handleFile(file) {
-    if (!file.type.match(/^image\//)) return;
-    currentFile = file;
-    downloadName.value = cleanBaseName(file.name);
-    await runProcessing({ initial: true });
+    if (!file || !file.type.startsWith('image/')) return;
+    state.file = file;
+    downloadName.value = baseName(file.name);
+    await run();
   }
 
-  async function runProcessing({ initial = false } = {}) {
-    if (!currentFile) return;
-    const processId = ++activeProcessId;
+  async function run() {
+    const job = ++state.job;
 
-    if (initial) {
-      resetCanvases();
-      uploadZone.style.display = 'none';
-      newImageBtn.classList.add('hidden');
-      resultArea.classList.add('hidden');
-    }
-
-    processingBar.classList.remove('hidden');
-    detectStatus.textContent = 'Processing';
-    detectStatus.dataset.state = 'busy';
-    processingFill.style.width = initial ? '18%' : '35%';
+    releaseUrls();
+    result.classList.add('is-hidden');
+    uploadZone.classList.add('is-hidden');
+    newImageBtn.classList.remove('is-hidden');
+    progress.classList.remove('is-hidden');
+    progressFill.style.width = '12%';
 
     try {
-      await raf();
-      processingFill.style.width = '50%';
-      const result = await processImage(currentFile, getProcessOptions());
-      if (processId !== activeProcessId) return;
+      await nextFrame();
+      progressFill.style.width = '46%';
 
-      removeState = result;
-      processingFill.style.width = '100%';
-      await delay(initial ? 160 : 80);
-      if (processId !== activeProcessId) return;
+      const output = await GeminiEngine.processImage(state.file);
+      if (job !== state.job) return;
 
-      processingBar.classList.add('hidden');
-      resultArea.classList.remove('hidden');
-      newImageBtn.classList.remove('hidden');
+      state.originalCanvas = output.originalCanvas;
+      state.cleanedCanvas = output.cleanedCanvas;
+      state.width = output.width;
+      state.height = output.height;
+      state.detection = output.detection;
 
-      drawOriginalCanvas(result.originalCanvas);
-      drawCleanedCanvas(result.cleanedCanvas || result.originalCanvas);
-      drawComparison(sliderPos);
+      progressFill.style.width = '78%';
+
+      const [beforeUrl, afterUrl] = await Promise.all([
+        canvasUrl(output.originalCanvas),
+        canvasUrl(output.cleanedCanvas)
+      ]);
+      if (job !== state.job) return;
+
+      state.urls = [beforeUrl, afterUrl];
+      imgBase.src = beforeUrl;
+      imgTop.src = afterUrl;
+      await Promise.all([decoded(imgBase), decoded(imgTop)]);
+      if (job !== state.job) return;
+
+      progressFill.style.width = '100%';
+      await sleep(140);
+      if (job !== state.job) return;
+
+      progress.classList.add('is-hidden');
+      progressFill.style.width = '0';
+      result.classList.remove('is-hidden');
+
+      setZoom(false);
+      setSplit(0.5);
       setView('compare');
-      renderDetectionStatus(result.detection);
-      showQualityFor(downloadFormat.value);
-      await updateSizeInfo();
-    } catch (e) {
-      console.error(e);
-      if (processId !== activeProcessId) return;
-      processingBar.classList.add('hidden');
-      uploadZone.style.display = '';
-      newImageBtn.classList.add('hidden');
-      detectStatus.textContent = 'Error';
-      detectStatus.dataset.state = 'low';
+      syncQualityVisibility();
+      updateSize();
+    } catch (err) {
+      console.error(err);
+      if (job !== state.job) return;
+      progress.classList.add('is-hidden');
+      progressFill.style.width = '0';
+      uploadZone.classList.remove('is-hidden');
+      newImageBtn.classList.add('is-hidden');
+      state.file = null;
     }
   }
 
-  function getProcessOptions() {
-    // Keep the removal path deliberately conservative. There are no user-selectable
-    // heuristics: a low-confidence match is left untouched rather than guessed.
-    return { mode: 'auto', cleanup: 'balanced', enhance: 'none' };
+  newImageBtn.addEventListener('click', reset);
+
+  function reset() {
+    state.job++;
+    releaseUrls();
+    state.file = null;
+    state.originalCanvas = null;
+    state.cleanedCanvas = null;
+    state.detection = null;
+    imgBase.removeAttribute('src');
+    imgTop.removeAttribute('src');
+    imgSingle.removeAttribute('src');
+    result.classList.add('is-hidden');
+    progress.classList.add('is-hidden');
+    newImageBtn.classList.add('is-hidden');
+    uploadZone.classList.remove('is-hidden');
+    sizeInfo.textContent = '—';
+    sizeInfo.removeAttribute('data-state');
   }
 
-  function scheduleReprocess() {
-    if (!currentFile) return;
-    clearTimeout(reprocessTimer);
-    reprocessTimer = setTimeout(() => runProcessing({ initial: false }), 220);
+  function releaseUrls() {
+    state.urls.forEach(url => URL.revokeObjectURL(url));
+    state.urls = [];
   }
 
+  /* -------------------------------------------------------------- View */
 
-  function resetCanvases() {
-    [compareCanvas, originalCanvas, cleanedCanvas].forEach(canvas => {
-      const ctx = canvas.getContext('2d');
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      canvas.width = 0;
-      canvas.height = 0;
+  segs.forEach(btn => btn.addEventListener('click', () => setView(btn.dataset.view)));
+
+  function setView(view) {
+    state.view = view;
+    segs.forEach(btn => {
+      const active = btn.dataset.view === view;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+
+    const single = view !== 'compare';
+    paneCompare.classList.toggle('is-hidden', single);
+    paneSingle.classList.toggle('is-hidden', !single);
+
+    if (single) {
+      const url = view === 'original' ? state.urls[0] : state.urls[1];
+      if (url && imgSingle.src !== url) imgSingle.src = url;
+    }
+  }
+
+  /* Compare divider. Driven by a CSS custom property so the browser handles
+   * compositing — no canvas redraw per pointer move, which is what made the
+   * old slider stutter on phones and on large images. */
+  function setSplit(ratio) {
+    state.split = Math.min(1, Math.max(0, ratio));
+    const pct = (state.split * 100).toFixed(3) + '%';
+    paneCompare.style.setProperty('--split', pct);
+    handle.setAttribute('aria-valuenow', String(Math.round(state.split * 100)));
+  }
+
+  let dragging = false;
+  let rafId = 0;
+  let pendingX = 0;
+
+  function pointerToSplit(clientX) {
+    const rect = paneCompare.getBoundingClientRect();
+    if (!rect.width) return state.split;
+    return (clientX - rect.left) / rect.width;
+  }
+
+  function scheduleSplit(clientX) {
+    pendingX = clientX;
+    if (rafId) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      setSplit(pointerToSplit(pendingX));
     });
   }
 
-  function drawOriginalCanvas(src) {
-    originalCanvas.width = src.width;
-    originalCanvas.height = src.height;
-    originalCanvas.getContext('2d').drawImage(src, 0, 0);
-  }
-
-  function drawCleanedCanvas(src) {
-    cleanedCanvas.width = src.width;
-    cleanedCanvas.height = src.height;
-    cleanedCanvas.getContext('2d').drawImage(src, 0, 0);
-  }
-
-  function drawComparison(pos) {
-    if (!removeState.originalCanvas || !removeState.cleanedCanvas) return;
-    const w = removeState.width;
-    const h = removeState.height;
-    compareCanvas.width = w;
-    compareCanvas.height = h;
-    const ctx = compareCanvas.getContext('2d', { willReadFrequently: true });
-
-    ctx.drawImage(removeState.originalCanvas, 0, 0);
-    const splitX = Math.round(w * pos);
-    ctx.drawImage(removeState.cleanedCanvas, splitX, 0, w - splitX, h, splitX, 0, w - splitX, h);
-
-    sliderHandle.style.left = (compareView.clientWidth * pos) + 'px';
-    sliderHandle.setAttribute('aria-valuenow', Math.round(pos * 100));
-  }
-
-  function updateSliderFromEvent(e) {
-    const rect = compareView.getBoundingClientRect();
-    let pos = (e.clientX - rect.left) / rect.width;
-    pos = Math.max(0.02, Math.min(0.98, pos));
-    sliderPos = pos;
-    drawComparison(pos);
-  }
-
-  sliderHandle.addEventListener('pointerdown', e => {
-    isDragging = true;
-    sliderHandle.setPointerCapture(e.pointerId);
-    updateSliderFromEvent(e);
-  });
-  sliderHandle.addEventListener('pointermove', e => {
-    if (isDragging) updateSliderFromEvent(e);
-  });
-  sliderHandle.addEventListener('pointerup', () => isDragging = false);
-  sliderHandle.addEventListener('pointercancel', () => isDragging = false);
-  sliderHandle.addEventListener('keydown', e => {
-    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  function startDrag(e) {
+    dragging = true;
+    handle.setPointerCapture && handle.setPointerCapture(e.pointerId);
+    scheduleSplit(e.clientX);
     e.preventDefault();
-    sliderPos += e.key === 'ArrowRight' ? 0.04 : -0.04;
-    sliderPos = Math.max(0.02, Math.min(0.98, sliderPos));
-    drawComparison(sliderPos);
+  }
+
+  handle.addEventListener('pointerdown', startDrag);
+  handle.addEventListener('pointermove', e => { if (dragging) scheduleSplit(e.clientX); });
+  handle.addEventListener('pointerup', () => { dragging = false; });
+  handle.addEventListener('pointercancel', () => { dragging = false; });
+
+  /* Tapping or dragging anywhere on the image also moves the divider. */
+  paneCompare.addEventListener('pointerdown', e => {
+    if (e.target === handle || handle.contains(e.target)) return;
+    dragging = true;
+    paneCompare.setPointerCapture && paneCompare.setPointerCapture(e.pointerId);
+    scheduleSplit(e.clientX);
   });
-  window.addEventListener('resize', () => drawComparison(sliderPos));
+  paneCompare.addEventListener('pointermove', e => { if (dragging) scheduleSplit(e.clientX); });
+  paneCompare.addEventListener('pointerup', () => { dragging = false; });
+  paneCompare.addEventListener('pointercancel', () => { dragging = false; });
+
+  handle.addEventListener('keydown', e => {
+    const step = e.shiftKey ? 0.1 : 0.02;
+    if (e.key === 'ArrowLeft') { setSplit(state.split - step); e.preventDefault(); }
+    else if (e.key === 'ArrowRight') { setSplit(state.split + step); e.preventDefault(); }
+    else if (e.key === 'Home') { setSplit(0); e.preventDefault(); }
+    else if (e.key === 'End') { setSplit(1); e.preventDefault(); }
+  });
+
+  /* Zoom focuses the bottom-right region where the mark lives, so the user can
+   * actually see the difference instead of squinting at a downscaled preview. */
+  zoomBtn.addEventListener('click', () => setZoom(!state.zoomed));
+
+  function setZoom(on) {
+    state.zoomed = on;
+    zoomBtn.setAttribute('aria-pressed', String(on));
+
+    if (!on || !state.width) {
+      [imgBase, imgTop, imgSingle].forEach(img => {
+        img.style.transform = '';
+        img.style.transformOrigin = '';
+      });
+      viewerStage.style.removeProperty('overflow');
+      return;
+    }
+
+    const d = state.detection;
+    const cx = d && d.found ? (d.x + d.size / 2) / state.width : 0.86;
+    const cy = d && d.found ? (d.y + d.size / 2) / state.height : 0.86;
+    const scale = 3;
+
+    [imgBase, imgTop, imgSingle].forEach(img => {
+      img.style.transformOrigin = `${(cx * 100).toFixed(2)}% ${(cy * 100).toFixed(2)}%`;
+      img.style.transform = `scale(${scale})`;
+    });
+  }
+
+  /* --------------------------------------------------------- Exporting */
 
   qualitySlider.addEventListener('input', () => {
-    qualityValue.textContent = qualitySlider.value + '%';
-    updateSizeInfo();
+    qualityValue.textContent = qualitySlider.value;
+    debounceSize();
   });
 
   downloadFormat.addEventListener('change', () => {
-    showQualityFor(downloadFormat.value);
-    updateSizeInfo();
+    syncQualityVisibility();
+    updateSize();
   });
 
-  [outputScale, targetSize].forEach(el => el.addEventListener('change', updateSizeInfo));
+  [outputScale, targetSize].forEach(el => el.addEventListener('change', updateSize));
 
-  function showQualityFor(format) {
-    qualityGroup.classList.toggle('hidden', format === 'png');
+  function syncQualityVisibility() {
+    qualityField.classList.toggle('is-hidden', downloadFormat.value === 'png');
   }
 
-  async function updateSizeInfo() {
-    if (!removeState.cleanedCanvas) return;
-    const token = ++sizeInfoToken;
+  let sizeTimer = 0;
+  function debounceSize() {
+    clearTimeout(sizeTimer);
+    sizeTimer = setTimeout(updateSize, 180);
+  }
+
+  async function updateSize() {
+    if (!state.cleanedCanvas) return;
+    const token = ++state.sizeToken;
     sizeInfo.textContent = '…';
 
     try {
-      const { blob } = await buildExportBlob();
-      if (token !== sizeInfoToken) return;
+      const { blob } = await buildBlob();
+      if (token !== state.sizeToken) return;
       const target = parseInt(targetSize.value, 10);
       sizeInfo.textContent = target > 0
-        ? `${formatBytes(blob.size)} / ${formatBytes(target)}`
-        : formatBytes(blob.size);
-      sizeInfo.dataset.state = target > 0 && blob.size > target ? 'warn' : 'ok';
-    } catch {
-      if (token === sizeInfoToken) sizeInfo.textContent = '—';
+        ? `${GeminiEngine.formatBytes(blob.size)} / ${GeminiEngine.formatBytes(target)}`
+        : GeminiEngine.formatBytes(blob.size);
+      if (target > 0 && blob.size > target) sizeInfo.dataset.state = 'warn';
+      else sizeInfo.removeAttribute('data-state');
+    } catch (_) {
+      if (token === state.sizeToken) sizeInfo.textContent = '—';
     }
   }
 
-  async function buildExportBlob() {
+  function exportCanvas(scale) {
+    const src = state.cleanedCanvas;
+    if (!scale || Math.abs(scale - 1) < 0.001) return src;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(src.width * scale));
+    canvas.height = Math.max(1, Math.round(src.height * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  }
+
+  async function buildBlob() {
     const fmt = downloadFormat.value;
     const q = parseInt(qualitySlider.value, 10) / 100;
-    const exportCanvas = getExportCanvas(removeState.cleanedCanvas, parseFloat(outputScale.value));
+    const canvas = exportCanvas(parseFloat(outputScale.value));
 
     if (fmt === 'auto') {
-      return chooseBestRasterBlob(exportCanvas, q);
+      const results = await Promise.all([
+        GeminiEngine.canvasToBlob(canvas, 'webp', q).then(b => ({ blob: b, format: typeFormat(b, 'webp') })),
+        GeminiEngine.canvasToBlob(canvas, 'jpeg', q).then(b => ({ blob: b, format: 'jpeg' })),
+        GeminiEngine.canvasToBlob(canvas, 'png', q).then(b => ({ blob: b, format: 'png' }))
+      ]);
+      return results.filter(r => r.blob && r.blob.size).sort((a, b) => a.blob.size - b.blob.size)[0];
     }
 
-    const blob = await canvasToBlob(exportCanvas, fmt, q);
-    return { blob, format: formatFromBlob(blob, fmt) };
-  }
-
-  async function chooseBestRasterBlob(canvas, quality) {
-    const pngPromise = canvasToBlob(canvas, 'png', quality).then(blob => ({ blob, format: 'png' }));
-    const jpegPromise = canvasToBlob(canvas, 'jpeg', quality).then(blob => ({ blob, format: 'jpeg' }));
-    const webpPromise = canvasToBlob(canvas, 'webp', quality).then(blob => ({ blob, format: formatFromBlob(blob, 'webp') }));
-    const candidates = await Promise.all([webpPromise, jpegPromise, pngPromise]);
-
-    return candidates
-      .filter(candidate => candidate.blob && candidate.blob.size > 0)
-      .sort((a, b) => a.blob.size - b.blob.size)[0];
+    const blob = await GeminiEngine.canvasToBlob(canvas, fmt, q);
+    return { blob, format: typeFormat(blob, fmt) };
   }
 
   downloadBtn.addEventListener('click', async () => {
-    if (!removeState.cleanedCanvas) return;
-    const { blob, format } = await buildExportBlob();
-    triggerDownload(blob, buildDownloadName(downloadName.value, extensionFor(format)));
+    if (!state.cleanedCanvas) return;
+    downloadBtn.disabled = true;
+    try {
+      const { blob, format } = await buildBlob();
+      const a = document.createElement('a');
+      const url = URL.createObjectURL(blob);
+      a.href = url;
+      a.download = fileNameFor(downloadName.value, extFor(format));
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } finally {
+      downloadBtn.disabled = false;
+    }
   });
 
   optimizeBtn.addEventListener('click', async () => {
-    if (!removeState.cleanedCanvas) return;
+    if (!state.cleanedCanvas) return;
     optimizeBtn.disabled = true;
-    optimizeBtn.textContent = 'Optimizing';
 
     try {
       const target = parseInt(targetSize.value, 10);
       const selected = downloadFormat.value;
+      const formats = selected === 'pdf' ? ['pdf']
+        : selected === 'jpeg' || selected === 'webp' ? [selected]
+          : ['webp', 'jpeg'];
 
-      if (target > 0) {
-        const formats = selected === 'pdf'
-          ? ['pdf']
-          : selected === 'jpeg' || selected === 'webp'
-            ? [selected]
-            : ['webp', 'jpeg'];
-        const best = await findBestTargetSettings(formats, target);
-        if (best) {
-          downloadFormat.value = best.format;
-          outputScale.value = String(best.scale);
-          qualitySlider.value = String(best.quality);
-          qualityValue.textContent = best.quality + '%';
-          showQualityFor(best.format);
-        }
-      } else if (selected === 'pdf') {
-        qualitySlider.value = String(Math.min(92, parseInt(qualitySlider.value, 10)));
-        qualityValue.textContent = qualitySlider.value + '%';
-      } else {
-        const best = await findSmallestPremiumSetting();
+      const best = target > 0
+        ? await fitToTarget(formats, target)
+        : await smallestGoodSetting(formats);
+
+      if (best) {
         downloadFormat.value = best.format;
         outputScale.value = String(best.scale);
         qualitySlider.value = String(best.quality);
-        qualityValue.textContent = best.quality + '%';
-        showQualityFor(best.format);
+        qualityValue.textContent = String(best.quality);
+        syncQualityVisibility();
       }
-
-      await updateSizeInfo();
+      await updateSize();
     } finally {
       optimizeBtn.disabled = false;
-      optimizeBtn.textContent = 'Optimize';
     }
   });
 
-  async function findSmallestPremiumSetting() {
-    const currentScale = parseFloat(outputScale.value);
-    const scales = [currentScale, 0.75, 0.5, 0.25]
-      .filter((scale, index, arr) => scale <= currentScale + 0.001 && arr.indexOf(scale) === index);
-    const quality = Math.min(92, Math.max(84, parseInt(qualitySlider.value, 10) - 4));
+  async function fitToTarget(formats, target) {
+    const current = parseFloat(outputScale.value);
+    const scales = [1, 0.75, 0.5, 0.25].filter(s => s <= current + 0.001);
     let best = null;
 
     for (const scale of scales) {
-      const canvas = getExportCanvas(removeState.cleanedCanvas, scale);
-      for (const format of ['webp', 'jpeg']) {
-        const blob = await canvasToBlob(canvas, format, quality / 100);
-        const actualFormat = formatFromBlob(blob, format);
-        const candidate = { format: actualFormat, scale, quality, size: blob.size };
-        if (!best || candidate.size < best.size) best = candidate;
-      }
-      if (scale === currentScale && best) break;
-    }
-
-    return best || { format: 'webp', scale: currentScale, quality };
-  }
-
-  async function findBestTargetSettings(formats, targetBytes) {
-    const currentScale = parseFloat(outputScale.value);
-    const scales = [1, 0.75, 0.5, 0.25].filter(scale => scale <= currentScale + 0.001);
-    let globalBest = null;
-
-    for (const scale of scales) {
-      const canvas = getExportCanvas(removeState.cleanedCanvas, scale);
-
+      const canvas = exportCanvas(scale);
       for (const format of formats) {
-        let lo = 40;
-        let hi = 100;
-        let best = null;
-
+        let lo = 40, hi = 100, found = null;
         for (let i = 0; i < 7; i++) {
           const q = Math.round((lo + hi) / 2);
-          const blob = await canvasToBlob(canvas, format, q / 100);
-          const actualFormat = formatFromBlob(blob, format);
-          if (blob.size <= targetBytes) {
-            best = { format: actualFormat, scale, quality: q, size: blob.size };
-            lo = q + 1;
-          } else {
-            hi = q - 1;
-          }
+          const blob = await GeminiEngine.canvasToBlob(canvas, format, q / 100);
+          if (blob.size <= target) { found = { format: typeFormat(blob, format), scale, quality: q, size: blob.size }; lo = q + 1; }
+          else hi = q - 1;
         }
-
-        if (best && (!globalBest || best.quality > globalBest.quality || (best.quality === globalBest.quality && best.size < globalBest.size))) {
-          globalBest = best;
-        }
+        if (found && (!best || found.quality > best.quality)) best = found;
       }
-
-      if (globalBest && globalBest.quality >= 82) return globalBest;
+      if (best && best.quality >= 82) return best;
     }
-
-    return globalBest;
+    return best;
   }
 
-  newImageBtn.addEventListener('click', () => {
-    currentFile = null;
-    removeState = { originalCanvas: null, cleanedCanvas: null, width: 0, height: 0, detection: null };
-    resetCanvases();
-    resultArea.classList.add('hidden');
-    uploadZone.style.display = '';
-    newImageBtn.classList.add('hidden');
-    processingBar.classList.add('hidden');
-    detectStatus.textContent = 'Ready';
-    detectStatus.dataset.state = 'ok';
-    sizeInfo.textContent = '—';
-  });
+  async function smallestGoodSetting(formats) {
+    const scale = parseFloat(outputScale.value);
+    const quality = Math.min(92, Math.max(82, parseInt(qualitySlider.value, 10) - 4));
+    const canvas = exportCanvas(scale);
+    let best = null;
 
-  function renderDetectionStatus(detection) {
-    if (!detection) {
-      detectStatus.textContent = 'Processed';
-      detectStatus.dataset.state = 'ok';
-      return;
+    for (const format of formats) {
+      const blob = await GeminiEngine.canvasToBlob(canvas, format, quality / 100);
+      const candidate = { format: typeFormat(blob, format), scale, quality, size: blob.size };
+      if (!best || candidate.size < best.size) best = candidate;
     }
-
-    const size = detection.logoSize ? `${detection.logoSize}px` : '';
-    const confidence = Math.round((detection.confidence || 0) * 100);
-    if (detection.skipped) {
-      detectStatus.textContent = 'No mark found · image unchanged';
-      detectStatus.dataset.state = 'low';
-      return;
-    }
-    detectStatus.textContent = `Gemini mark removed · ${confidence}%`;
-    detectStatus.dataset.state = confidence >= 50 ? 'ok' : 'low';
+    return best;
   }
 
-  function getExportCanvas(sourceCanvas, scale) {
-    if (!scale || Math.abs(scale - 1) < 0.001) return sourceCanvas;
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(sourceCanvas.width * scale));
-    canvas.height = Math.max(1, Math.round(sourceCanvas.height * scale));
-    const ctx = canvas.getContext('2d');
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(sourceCanvas, 0, 0, canvas.width, canvas.height);
-    return canvas;
+  /* ----------------------------------------------------------- Helpers */
+
+  function typeFormat(blob, requested) {
+    if (!blob) return requested === 'auto' ? 'png' : requested;
+    if (blob.type === 'image/jpeg') return 'jpeg';
+    if (blob.type === 'image/webp') return 'webp';
+    if (blob.type === 'image/png') return 'png';
+    if (blob.type === 'application/pdf') return 'pdf';
+    return requested === 'auto' ? 'png' : requested;
   }
 
-  function triggerDownload(blob, filename) {
-    const a = document.createElement('a');
-    const url = URL.createObjectURL(blob);
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  function extFor(format) {
+    return format === 'jpeg' ? '.jpg' : format === 'webp' ? '.webp' : format === 'pdf' ? '.pdf' : '.png';
   }
 
-  function cleanBaseName(name) {
+  function baseName(name) {
     return (name || 'image').replace(/\.[^.]+$/, '').trim() || 'image';
   }
 
-  function buildDownloadName(name, ext) {
-    const base = cleanBaseName(name).replace(/[\\/:*?"<>|]+/g, '-');
+  function fileNameFor(name, ext) {
+    const base = baseName(name).replace(/[\\/:*?"<>|]+/g, '-');
     return base.toLowerCase().endsWith(ext) ? base : base + ext;
   }
 
-  function formatFromBlob(blob, requestedFormat) {
-    if (blob && blob.type === 'image/jpeg') return 'jpeg';
-    if (blob && blob.type === 'image/webp') return 'webp';
-    if (blob && blob.type === 'application/pdf') return 'pdf';
-    if (blob && blob.type === 'image/png') return 'png';
-    return requestedFormat === 'auto' ? 'png' : requestedFormat;
+  function canvasUrl(canvas) {
+    return new Promise(resolve => canvas.toBlob(blob => resolve(URL.createObjectURL(blob)), 'image/png'));
   }
 
-  function extensionFor(format) {
-    if (format === 'jpeg') return '.jpg';
-    if (format === 'webp') return '.webp';
-    if (format === 'pdf') return '.pdf';
-    return '.png';
+  function decoded(img) {
+    if (img.decode) return img.decode().catch(() => {});
+    return new Promise(resolve => { img.onload = resolve; img.onerror = resolve; });
   }
 
-  function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
-  function raf() { return new Promise(resolve => requestAnimationFrame(resolve)); }
+  function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+  function nextFrame() { return new Promise(r => requestAnimationFrame(r)); }
+
+  /* Warm the templates (and the worker) so the first drop feels instant. */
+  if (window.GeminiEngine && GeminiEngine.loadTemplates) {
+    GeminiEngine.loadTemplates();
+  }
 })();

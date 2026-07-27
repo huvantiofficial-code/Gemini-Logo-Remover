@@ -2,82 +2,135 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Gemini Logo & Watermark Remover</title>
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Gemini Logo &amp; Watermark Remover</title>
+<meta name="description" content="Remove the Gemini sparkle watermark from your images. Runs entirely in your browser.">
+<meta name="theme-color" content="#0b0d12">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; worker-src 'self' blob:; child-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<svg class="icon-defs" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-sun" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="4.2"/>
+      <path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.6 1.6M17 17l1.6 1.6M18.6 5.4L17 7M7 17l-1.6 1.6"/>
+    </symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24">
+      <path d="M20.5 14.3A8.6 8.6 0 019.7 3.5a8.6 8.6 0 1010.8 10.8z"/>
+    </symbol>
+    <symbol id="i-plus-image" viewBox="0 0 24 24">
+      <path d="M20.5 13.4V6.2a1.7 1.7 0 00-1.7-1.7H5.2a1.7 1.7 0 00-1.7 1.7v11.6a1.7 1.7 0 001.7 1.7h8.2"/>
+      <path d="M3.9 16.4l4.2-4.2a1.7 1.7 0 012.4 0l3.3 3.3"/>
+      <circle cx="15.4" cy="9.1" r="1.5"/>
+      <path d="M18.4 15.6v5.2M15.8 18.2H21"/>
+    </symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24">
+      <path d="M12 15.6V3.8M12 3.8L7.8 8M12 3.8L16.2 8"/>
+      <path d="M3.6 15.2v3.4a2 2 0 002 2h12.8a2 2 0 002-2v-3.4"/>
+    </symbol>
+    <symbol id="i-download" viewBox="0 0 24 24">
+      <path d="M12 3.6v11.8M12 15.4L7.8 11.2M12 15.4l4.2-4.2"/>
+      <path d="M3.6 16.4v2.2a2 2 0 002 2h12.8a2 2 0 002-2v-2.2"/>
+    </symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24">
+      <path d="M12 2.6l2.3 6.4 6.4 2.3-6.4 2.3-2.3 6.4-2.3-6.4L3.3 11.3l6.4-2.3z"/>
+    </symbol>
+    <symbol id="i-split" viewBox="0 0 24 24">
+      <path d="M12 3.4v17.2"/>
+      <path d="M8.6 8.2L5.2 12l3.4 3.8M15.4 8.2L18.8 12l-3.4 3.8"/>
+    </symbol>
+    <symbol id="i-before" viewBox="0 0 24 24">
+      <rect x="3.4" y="4.6" width="17.2" height="14.8" rx="1"/>
+      <path d="M3.4 15.6l4.6-4.6a1.6 1.6 0 012.3 0l6.3 6.3"/>
+      <circle cx="15.2" cy="9" r="1.4"/>
+    </symbol>
+    <symbol id="i-after" viewBox="0 0 24 24">
+      <rect x="3.4" y="4.6" width="17.2" height="14.8" rx="1"/>
+      <path d="M8 12.4l2.6 2.6 5.4-5.6"/>
+    </symbol>
+    <symbol id="i-zoom" viewBox="0 0 24 24">
+      <circle cx="10.8" cy="10.8" r="6.6"/>
+      <path d="M15.6 15.6l4.6 4.6M8.4 10.8h4.8M10.8 8.4v4.8"/>
+    </symbol>
+  </defs>
+</svg>
+
 <div id="app">
   <header class="header">
-    <div class="brand" aria-label="Gemini Logo & Watermark Remover">
-      <span class="brand-icon">✦</span>
-      <span class="brand-text">Gemini Logo & Watermark Remover</span>
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><svg class="icon"><use href="#i-spark"/></svg></span>
+      <h1 class="brand-text">Gemini Watermark Remover</h1>
     </div>
     <div class="header-actions">
-      <button id="theme-toggle" class="btn-secondary btn-compact" type="button" aria-label="Toggle dark mode">Dark</button>
-      <button id="new-image-btn" class="btn-secondary btn-compact hidden" type="button">New image</button>
+      <button id="new-image-btn" class="icon-btn is-hidden" type="button" title="New image" aria-label="New image">
+        <svg class="icon" aria-hidden="true"><use href="#i-plus-image"/></svg>
+      </button>
+      <button id="theme-toggle" class="icon-btn" type="button" title="Toggle theme" aria-label="Toggle theme" aria-pressed="false">
+        <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"/></svg>
+        <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"/></svg>
+      </button>
     </div>
   </header>
 
-  <main>
-    <section class="workspace" aria-label="Watermark remover workspace">
-      <div id="upload-zone" class="upload-zone">
-        <div class="upload-icon" aria-hidden="true">
-          <svg width="54" height="54" viewBox="0 0 48 48" fill="none"><path d="M24 4L24 32M24 4L16 14M24 4L32 14" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 32V40C4 42.2 5.8 44 8 44H40C42.2 44 44 42.2 44 40V32" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
-        </div>
-        <p class="upload-label">Upload image</p>
-        <p class="upload-sub">Drag & drop or click to select</p>
-        <input type="file" id="file-input" accept="image/png,image/jpeg,image/webp,image/jpg" hidden>
-      </div>
+  <main class="stage">
+    <section id="upload-zone" class="uploader" tabindex="0" role="button" aria-label="Upload an image">
+      <span class="uploader-icon" aria-hidden="true"><svg class="icon"><use href="#i-upload"/></svg></span>
+      <span class="uploader-title">Drop an image</span>
+      <span class="uploader-hint">or click to browse — PNG, JPG, WebP</span>
+      <input type="file" id="file-input" accept="image/png,image/jpeg,image/webp" hidden>
+    </section>
 
-      <div id="processing-bar" class="processing-bar hidden" aria-live="polite">
-        <div class="processing-fill"></div>
-      </div>
+    <div id="progress" class="progress is-hidden" role="progressbar" aria-label="Processing">
+      <span class="progress-fill"></span>
+    </div>
 
-      <div id="result-area" class="result-area hidden">
-        <div class="result-topbar">
-          <div class="result-toolbar" aria-label="Preview mode">
-            <button class="view-btn active" type="button" data-view="compare" title="Before / After">Compare</button>
-            <button class="view-btn" type="button" data-view="original" title="Before">Before</button>
-            <button class="view-btn" type="button" data-view="cleaned" title="After">After</button>
-          </div>
-          <div class="topbar-actions">
-            <div class="detect-status" id="detect-status">Ready</div>
-          </div>
-        </div>
-
-        <div class="mode-note" role="note">Automatic detection · only the Gemini mark is changed</div>
-
-        <div class="result-viewport">
-          <div id="compare-view" class="compare-view active">
-            <canvas id="compare-canvas"></canvas>
-            <div id="slider-handle" class="slider-handle" role="slider" aria-label="Before after comparison" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
-              <div class="slider-line"></div>
-              <div class="slider-knob">
-                <svg width="22" height="22" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 4L6 16M14 4L14 16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="10" cy="10" r="3" fill="currentColor"/></svg>
-              </div>
+    <section id="result" class="result is-hidden">
+      <div class="viewer" id="viewer">
+        <div class="viewer-stage" id="viewer-stage">
+          <div class="pane pane-compare" id="pane-compare">
+            <img id="img-base" class="layer" alt="Original image">
+            <div class="layer-clip" id="layer-clip">
+              <img id="img-top" class="layer" alt="Cleaned image">
             </div>
-            <span class="label-before">Before</span>
-            <span class="label-after">After</span>
+            <div class="handle" id="handle" role="slider" tabindex="0"
+                 aria-label="Compare before and after" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+              <span class="handle-grip" aria-hidden="true"><svg class="icon"><use href="#i-split"/></svg></span>
+            </div>
           </div>
-          <div id="original-view" class="single-view hidden">
-            <canvas id="original-canvas"></canvas>
-          </div>
-          <div id="cleaned-view" class="single-view hidden">
-            <canvas id="cleaned-canvas"></canvas>
+          <div class="pane pane-single is-hidden" id="pane-single">
+            <img id="img-single" class="layer" alt="Preview">
           </div>
         </div>
 
-        <div class="result-actions">
-          <div class="filename-group control-card">
-            <label class="control-label" for="download-name">File name</label>
-            <input type="text" id="download-name" class="filename-input" placeholder="image">
+        <div class="viewer-bar">
+          <div class="segmented" role="tablist" aria-label="Preview mode">
+            <button class="seg is-active" type="button" data-view="compare" role="tab" aria-selected="true" title="Compare" aria-label="Compare">
+              <svg class="icon" aria-hidden="true"><use href="#i-split"/></svg>
+            </button>
+            <button class="seg" type="button" data-view="original" role="tab" aria-selected="false" title="Before" aria-label="Before">
+              <svg class="icon" aria-hidden="true"><use href="#i-before"/></svg>
+            </button>
+            <button class="seg" type="button" data-view="cleaned" role="tab" aria-selected="false" title="After" aria-label="After">
+              <svg class="icon" aria-hidden="true"><use href="#i-after"/></svg>
+            </button>
           </div>
+          <button id="zoom-btn" class="icon-btn icon-btn-ghost" type="button" title="Zoom to the watermark area" aria-label="Zoom to the watermark area" aria-pressed="false">
+            <svg class="icon" aria-hidden="true"><use href="#i-zoom"/></svg>
+          </button>
+        </div>
+      </div>
 
-          <div class="format-group control-card">
-            <label class="control-label" for="download-format">Format</label>
-            <select id="download-format" class="format-select">
+      <div class="panel">
+        <div class="field field-name">
+          <label class="field-label" for="download-name">Name</label>
+          <input type="text" id="download-name" class="field-input" placeholder="image" spellcheck="false" autocomplete="off">
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="download-format">Format</label>
+          <div class="select-shell">
+            <select id="download-format" class="field-input">
               <option value="auto">Auto</option>
               <option value="png">PNG</option>
               <option value="jpeg">JPG</option>
@@ -85,10 +138,24 @@
               <option value="pdf">PDF</option>
             </select>
           </div>
+        </div>
 
-          <div class="target-group control-card">
-            <label class="control-label" for="target-size">Target</label>
-            <select id="target-size" class="format-select">
+        <div class="field">
+          <label class="field-label" for="output-scale">Scale</label>
+          <div class="select-shell">
+            <select id="output-scale" class="field-input">
+              <option value="1">100%</option>
+              <option value="0.75">75%</option>
+              <option value="0.5">50%</option>
+              <option value="0.25">25%</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="target-size">Target</label>
+          <div class="select-shell">
+            <select id="target-size" class="field-input">
               <option value="0">None</option>
               <option value="307200">300 KB</option>
               <option value="512000">500 KB</option>
@@ -96,39 +163,32 @@
               <option value="2097152">2 MB</option>
             </select>
           </div>
-
-          <div class="scale-group control-card">
-            <label class="control-label" for="output-scale">Size</label>
-            <select id="output-scale" class="format-select">
-              <option value="1">Original</option>
-              <option value="0.75">75%</option>
-              <option value="0.5">50%</option>
-              <option value="0.25">25%</option>
-            </select>
-          </div>
-
-          <div class="quality-group control-card" id="quality-group">
-            <label class="control-label" for="quality-slider">Quality</label>
-            <input type="range" id="quality-slider" min="40" max="100" value="100" class="quality-slider">
-            <span id="quality-value" class="quality-value">100%</span>
-          </div>
-
-          <div class="download-card">
-            <div class="size-info" id="size-info">—</div>
-            <button id="optimize-btn" class="btn-secondary" type="button">Optimize</button>
-            <button id="download-btn" class="btn-primary" type="button">Download</button>
-          </div>
         </div>
-      </div>
 
-      <div id="drop-overlay" class="drop-overlay">
-        <div class="drop-overlay-inner">
-          <svg width="64" height="64" viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M24 4L24 32M24 4L16 14M24 4L32 14" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 32V40C4 42.2 5.8 44 8 44H40C42.2 44 44 42.2 44 40V32" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
-          <p>Drop image</p>
+        <div class="field field-quality" id="quality-field">
+          <label class="field-label" for="quality-slider">
+            Quality <output id="quality-value" for="quality-slider">100</output>
+          </label>
+          <input type="range" id="quality-slider" class="range" min="40" max="100" value="100">
+        </div>
+
+        <div class="panel-actions">
+          <span class="size-readout" id="size-info" aria-live="polite">—</span>
+          <button id="optimize-btn" class="btn btn-ghost" type="button">Optimize</button>
+          <button id="download-btn" class="btn btn-solid" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>
+            <span>Download</span>
+          </button>
         </div>
       </div>
     </section>
   </main>
+</div>
+
+<div id="drop-overlay" class="drop-overlay" aria-hidden="true">
+  <div class="drop-card">
+    <svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg>
+  </div>
 </div>
 
 <script src="engine.js"></script>

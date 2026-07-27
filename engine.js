@@ -1,609 +1,869 @@
-/* Gemini Logo & Watermark Remover – detection + reverse alpha blending engine */
+/* Gemini Logo & Watermark Remover — detection + reverse alpha restoration engine
+ *
+ * Gemini stamps its sparkle mark with plain alpha compositing:
+ *
+ *     watermarked = a * 255 + (1 - a) * original
+ *
+ * so the exact inverse is
+ *
+ *     original = (watermarked - a * 255) / (1 - a)
+ *
+ * The hard part is not the algebra, it is knowing *whether* and *where* a mark
+ * is actually present. Applying the inverse where there is no mark subtracts
+ * light in the shape of the sparkle, which is exactly what "the tool added a
+ * Gemini logo to my image" looks like. This engine therefore never applies the
+ * inverse on a guess. Every candidate has to pass three independent gates:
+ *
+ *   1. Structure match  — normalised cross-correlation between the Laplacian of
+ *                         the image and the Laplacian of the alpha template.
+ *                         Working on the Laplacian removes the unknown
+ *                         background, so the score measures shape only.
+ *   2. Strength fit     — the blend factor is solved for by bisection. A clean
+ *                         image fits a strength of ~0 and is rejected.
+ *   3. Residual proof   — the mark is removed on a scratch buffer and re-scored.
+ *                         If the sparkle structure did not actually disappear,
+ *                         the edit is discarded and the image is returned as-is.
+ *
+ * Anything that fails is left untouched. No inpainting, no blurring, no
+ * sharpening, no "best effort" fallback.
+ */
 
-const ALPHA_NOISE_FLOOR = 3 / 255;
-const ALPHA_THRESHOLD = 0.0035;
-const MAX_ALPHA = 0.985;
-const LOGO_VALUE = 255;
-const GEMINI_RATIO = 48 / 1024;
+(function (global) {
+  'use strict';
 
-let alphaMap36 = null;
-let alphaMap48 = null;
-let alphaMap96 = null;
-let alphaMap96New = null;
-let alphaMapsLoaded = false;
-const alphaMapCache = new Map();
+  const LOGO_VALUE = 255;
+  const MAX_ALPHA = 0.972;
+  const MIN_ALPHA = 0.0025;
 
-async function loadAlphaMaps() {
-  if (alphaMapsLoaded) return;
+  /* Accept/reject gates (tuned against synthetic ground-truth fixtures). */
+  const MATCH_THRESHOLD = 0.34;   // Laplacian NCC needed to consider a match.
+  const STRONG_MATCH = 0.55;      // Score above which we skip further searching.
+  const MIN_STRENGTH = 0.30;      // Below this the "mark" is indistinguishable from noise.
+  const MAX_STRENGTH = 1.45;
+  const RESIDUAL_RATIO = 0.62;    // Residual must fall to <62% of the original score.
 
-  async function loadAlphaMap(src) {
-    const response = await fetch(src);
-    const blob = await response.blob();
-    const img = new Image();
-    const url = URL.createObjectURL(blob);
-    img.src = url;
-    await new Promise((resolve, reject) => {
-      img.onload = resolve;
-      img.onerror = reject;
+  /* Gemini keeps a constant margin/size ratio: 32/48 === 64/96 === 2/3.
+   * That means a uniformly resized Gemini image still places the mark at
+   * (w - 5n/3, h - 5n/3), which turns the scale search into a 1-D problem. */
+  const MARGIN_RATIO = 2 / 3;
+
+  const TEMPLATE_SOURCES = [
+    { id: 'v1', src: 'src/assets/bg_48.png', size: 48, kind: 'rgb' },
+    { id: 'v1', src: 'src/assets/bg_96.png', size: 96, kind: 'rgb' },
+    { id: 'v2', src: 'src/assets/bg_96_20260520.png', size: 96, kind: 'rgb' }
+  ];
+
+  const families = new Map();   // id -> [{ size, alpha }] sorted by size
+  const templateCache = new Map();
+  let loadPromise = null;
+
+  /* ------------------------------------------------------------------ *
+   * Template loading
+   * ------------------------------------------------------------------ */
+
+  function loadTemplates() {
+    if (loadPromise) return loadPromise;
+
+    loadPromise = Promise.all(TEMPLATE_SOURCES.map(readTemplateSource))
+      .then(entries => {
+        entries.filter(Boolean).forEach(entry => {
+          if (!families.has(entry.id)) families.set(entry.id, []);
+          families.get(entry.id).push(entry);
+        });
+        families.forEach(list => list.sort((a, b) => a.size - b.size));
+        return families;
+      })
+      .catch(err => {
+        console.error('Alpha template load failed:', err);
+        return families;
+      });
+
+    return loadPromise;
+  }
+
+  async function readTemplateSource(descriptor) {
+    try {
+      const bitmap = await loadBitmap(descriptor.src);
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(bitmap, 0, 0);
+      const { data } = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+      const alpha = new Float32Array(bitmap.width * bitmap.height);
+
+      for (let i = 0; i < alpha.length; i++) {
+        const o = i * 4;
+        alpha[i] = Math.max(data[o], data[o + 1], data[o + 2]) / 255;
+      }
+
+      if (bitmap.close) bitmap.close();
+      return { id: descriptor.id, size: bitmap.width, alpha };
+    } catch (err) {
+      console.warn('Skipping template', descriptor.src, err);
+      return null;
+    }
+  }
+
+  function loadBitmap(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('Cannot load ' + src));
+      img.src = src;
     });
+  }
 
-    const canvas = document.createElement('canvas');
-    canvas.width = img.width;
-    canvas.height = img.height;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(img, 0, 0);
-    const imageData = ctx.getImageData(0, 0, img.width, img.height);
-    const alpha = new Float32Array(img.width * img.height);
+  /* ------------------------------------------------------------------ *
+   * Template preparation (resample + Laplacian signature)
+   * ------------------------------------------------------------------ */
+
+  function getTemplate(familyId, size) {
+    const n = Math.max(16, Math.round(size));
+    const key = familyId + ':' + n;
+    if (templateCache.has(key)) return templateCache.get(key);
+
+    const list = families.get(familyId);
+    if (!list || !list.length) return null;
+
+    /* Resample from the closest captured template to limit interpolation error. */
+    let source = list[0];
+    for (const entry of list) {
+      if (Math.abs(entry.size - n) < Math.abs(source.size - n)) source = entry;
+    }
+
+    const alpha = source.size === n ? source.alpha : resampleAlpha(source.alpha, source.size, n);
+    const template = buildTemplate(familyId, n, alpha);
+    templateCache.set(key, template);
+    return template;
+  }
+
+  function resampleAlpha(src, srcSize, n) {
+    const out = new Float32Array(n * n);
+    const ratio = (srcSize - 1) / Math.max(1, n - 1);
+
+    for (let y = 0; y < n; y++) {
+      const sy = y * ratio;
+      const y0 = Math.floor(sy);
+      const y1 = Math.min(srcSize - 1, y0 + 1);
+      const fy = sy - y0;
+      for (let x = 0; x < n; x++) {
+        const sx = x * ratio;
+        const x0 = Math.floor(sx);
+        const x1 = Math.min(srcSize - 1, x0 + 1);
+        const fx = sx - x0;
+        const top = src[y0 * srcSize + x0] * (1 - fx) + src[y0 * srcSize + x1] * fx;
+        const bot = src[y1 * srcSize + x0] * (1 - fx) + src[y1 * srcSize + x1] * fx;
+        out[y * n + x] = top * (1 - fy) + bot * fy;
+      }
+    }
+    return out;
+  }
+
+  /* The signature is the discrete Laplacian of the alpha map. Because
+   * L(image) = a*255 + (1-a)*L(bg), the Laplacian of a watermarked patch is
+   * dominated by the Laplacian of `a` scaled by (255 - background), which is
+   * why correlating Laplacians is background independent. */
+  /* The captured templates were photographed off a real screen, so their
+   * "transparent" background is not exactly zero — bg_96_20260520.png sits at
+   * roughly 0.012 with per-pixel dither. Left alone that dither dominates the
+   * Laplacian signature and the sparkle shape gets lost in it. Estimate the
+   * floor from the lower half of the distribution and flatten everything under
+   * it, which also guarantees we never touch pixels outside the glyph. */
+  function denoiseAlpha(alpha) {
+    const sorted = Float32Array.from(alpha).sort();
+    const median = sorted[sorted.length >> 1];
+    const p90 = sorted[Math.floor(sorted.length * 0.9)];
+    const floor = Math.min(median * 2.5 + 0.004, p90 * 0.25);
+    const out = new Float32Array(alpha.length);
+    const scale = 1 / Math.max(1e-6, 1 - floor);
 
     for (let i = 0; i < alpha.length; i++) {
-      const idx = i * 4;
-      alpha[i] = Math.max(imageData.data[idx], imageData.data[idx + 1], imageData.data[idx + 2]) / 255;
+      out[i] = alpha[i] <= floor ? 0 : (alpha[i] - floor) * scale;
+    }
+    return out;
+  }
+
+  function buildTemplate(familyId, n, rawAlpha) {
+    const alpha = denoiseAlpha(rawAlpha);
+    const lap = new Float32Array(n * n);
+    let energy = 0;
+    let coverage = 0;
+
+    for (let y = 1; y < n - 1; y++) {
+      for (let x = 1; x < n - 1; x++) {
+        const i = y * n + x;
+        const v = 4 * alpha[i] - alpha[i - 1] - alpha[i + 1] - alpha[i - n] - alpha[i + n];
+        lap[i] = v;
+        energy += v * v;
+      }
+    }
+    for (let i = 0; i < alpha.length; i++) if (alpha[i] > 0.02) coverage++;
+
+    /* Sparse index of the significant Laplacian samples keeps scoring fast for
+     * large templates without losing the thin sparkle arms. */
+    const threshold = Math.sqrt(energy / Math.max(1, n * n)) * 0.30;
+    const idx = [];
+    const val = [];
+    for (let y = 1; y < n - 1; y++) {
+      for (let x = 1; x < n - 1; x++) {
+        const i = y * n + x;
+        if (Math.abs(lap[i]) >= threshold) { idx.push(i); val.push(lap[i]); }
+      }
     }
 
-    URL.revokeObjectURL(url);
-    return prepareAlphaMap(img.width, img.height, alpha);
+    let sparseEnergy = 0;
+    for (let i = 0; i < val.length; i++) sparseEnergy += val[i] * val[i];
+
+    return {
+      familyId,
+      size: n,
+      alpha,
+      lap,
+      energy,
+      coverage,
+      sparseIdx: Int32Array.from(idx),
+      sparseVal: Float32Array.from(val),
+      sparseEnergy
+    };
   }
 
-  async function loadFloatAlphaMap(src, size) {
-    const response = await fetch(src);
-    const buffer = await response.arrayBuffer();
-    if (buffer.byteLength !== size * size * 4) throw new Error(`Bad alpha map: ${src}`);
-    return prepareAlphaMap(size, size, new Float32Array(buffer));
+  /* ------------------------------------------------------------------ *
+   * Region of interest: luminance + Laplacian
+   * ------------------------------------------------------------------ */
+
+  function buildRoi(imageData, x0, y0, w, h) {
+    const { data, width } = imageData;
+    const lum = new Float32Array(w * h);
+
+    for (let y = 0; y < h; y++) {
+      let src = ((y0 + y) * width + x0) * 4;
+      let dst = y * w;
+      for (let x = 0; x < w; x++, src += 4, dst++) {
+        lum[dst] = 0.299 * data[src] + 0.587 * data[src + 1] + 0.114 * data[src + 2];
+      }
+    }
+
+    const lap = new Float32Array(w * h);
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = y * w + x;
+        lap[i] = 4 * lum[i] - lum[i - 1] - lum[i + 1] - lum[i - w] - lum[i + w];
+      }
+    }
+
+    return { x0, y0, w, h, lum, lap };
   }
 
-  try {
-    [alphaMap36, alphaMap48, alphaMap96, alphaMap96New] = await Promise.all([
-      loadFloatAlphaMap('src/assets/bg_36_v2.bin', 36),
-      loadAlphaMap('src/assets/bg_48.png'),
-      loadAlphaMap('src/assets/bg_96.png'),
-      loadAlphaMap('src/assets/bg_96_20260520.png')
-    ]);
-    alphaMapCache.set('36', alphaMap36);
-    alphaMapCache.set('48', alphaMap48);
-    alphaMapCache.set('96', alphaMap96);
-    alphaMapCache.set('96:new', alphaMap96New);
-  } catch (e) {
-    console.error('Failed to load Gemini alpha maps:', e);
+  /* Normalised cross-correlation between the ROI Laplacian and the template
+   * Laplacian, evaluated at ROI-local (px, py). `stride` subsamples the sparse
+   * index for a cheap coarse pass. */
+  function score(roi, tpl, px, py, stride) {
+    const { lap, w } = roi;
+    const idx = tpl.sparseIdx;
+    const val = tpl.sparseVal;
+    const n = tpl.size;
+    const step = stride || 1;
+    let sxy = 0, sxx = 0, syy = 0;
+
+    for (let k = 0; k < idx.length; k += step) {
+      const t = idx[k];
+      const ty = (t / n) | 0;
+      const tx = t - ty * n;
+      const image = lap[(py + ty) * w + px + tx];
+      const a = val[k];
+      sxy += a * image;
+      sxx += a * a;
+      syy += image * image;
+    }
+
+    if (sxx < 1e-9 || syy < 1e-6) return 0;
+    return sxy / Math.sqrt(sxx * syy);
   }
 
-  alphaMapsLoaded = true;
-}
+  /* Least-squares amplitude of the template inside the patch. Its *sign* tells
+   * the bisection whether we under- or over-subtracted. */
+  function residualAmplitude(patch, tpl, strength) {
+    const n = tpl.size;
+    const p = n + 2;
+    const alpha = tpl.alpha;
+    const work = new Float32Array(p * p);
+    work.set(patch);
 
-function prepareAlphaMap(width, height, data) {
-  let active = 0;
-  let strong = 0;
-  let sum = 0;
-  let max = 0;
+    for (let y = 0; y < n; y++) {
+      for (let x = 0; x < n; x++) {
+        const a = Math.min(alpha[y * n + x] * strength, MAX_ALPHA);
+        if (a < MIN_ALPHA) continue;
+        const i = (y + 1) * p + (x + 1);
+        work[i] = (work[i] - a * LOGO_VALUE) / (1 - a);
+      }
+    }
 
-  for (let i = 0; i < data.length; i++) {
-    const signal = Math.max(0, data[i] - ALPHA_NOISE_FLOOR);
-    if (signal > ALPHA_THRESHOLD) active++;
-    if (signal > 0.045) strong++;
-    sum += signal;
-    if (data[i] > max) max = data[i];
+    const idx = tpl.sparseIdx;
+    const val = tpl.sparseVal;
+    let sxy = 0, sxx = 0, syy = 0;
+
+    for (let k = 0; k < idx.length; k++) {
+      const t = idx[k];
+      const ty = (t / n) | 0;
+      const tx = t - ty * n;
+      const i = (ty + 1) * p + (tx + 1);
+      const l = 4 * work[i] - work[i - 1] - work[i + 1] - work[i - p] - work[i + p];
+      const a = val[k];
+      sxy += a * l;
+      sxx += a * a;
+      syy += l * l;
+    }
+
+    const ncc = sxx > 1e-9 && syy > 1e-6 ? sxy / Math.sqrt(sxx * syy) : 0;
+    return { amplitude: sxx > 1e-9 ? sxy / sxx : 0, ncc };
   }
 
-  return { width, height, size: width, data, active, strong, alphaWeight: sum, maxAlpha: max };
-}
+  function extractLumPatch(roi, px, py, n) {
+    const p = n + 2;
+    const out = new Float32Array(p * p);
+    for (let y = 0; y < p; y++) {
+      const sy = py - 1 + y;
+      for (let x = 0; x < p; x++) {
+        const sx = px - 1 + x;
+        out[y * p + x] = (sy >= 0 && sy < roi.h && sx >= 0 && sx < roi.w)
+          ? roi.lum[sy * roi.w + sx]
+          : 0;
+      }
+    }
+    return out;
+  }
 
-function getAlphaMap(size, variant = 'default') {
-  const rounded = Math.max(16, Math.round(size));
-  const key = variant === 'new96' ? `${rounded}:new` : String(rounded);
-  if (alphaMapCache.has(key)) return alphaMapCache.get(key);
+  /* Solve for the blend strength. A clean patch converges to ~0 and is
+   * rejected by MIN_STRENGTH; this is the gate that stops the tool from
+   * carving a sparkle into images that never had one. */
+  function fitStrength(roi, tpl, px, py) {
+    const patch = extractLumPatch(roi, px, py, tpl.size);
+    let lo = 0;
+    let hi = MAX_STRENGTH + 0.2;
 
-  let source;
-  if (variant === 'new96') source = alphaMap96New || alphaMap96;
-  else if (rounded <= 42) source = alphaMap36 || alphaMap48;
-  else if (rounded <= 64) source = alphaMap48;
-  else source = alphaMap96;
+    for (let i = 0; i < 16; i++) {
+      const mid = (lo + hi) / 2;
+      if (residualAmplitude(patch, tpl, mid).amplitude > 0) lo = mid;
+      else hi = mid;
+    }
 
-  if (!source) return null;
-  const resized = resampleAlphaMap(source, rounded, rounded);
-  alphaMapCache.set(key, resized);
-  return resized;
-}
+    const strength = (lo + hi) / 2;
+    return { strength, patch, residual: residualAmplitude(patch, tpl, strength) };
+  }
 
-function resampleAlphaMap(source, width, height) {
-  const out = new Float32Array(width * height);
-  const sxRatio = (source.width - 1) / Math.max(1, width - 1);
-  const syRatio = (source.height - 1) / Math.max(1, height - 1);
+  /* ------------------------------------------------------------------ *
+   * Positional search
+   * ------------------------------------------------------------------ */
 
-  for (let y = 0; y < height; y++) {
-    const sy = y * syRatio;
-    const y0 = Math.floor(sy);
-    const y1 = Math.min(source.height - 1, y0 + 1);
-    const fy = sy - y0;
+  function refine(roi, tpl, cx, cy, radius, coarseStep) {
+    const n = tpl.size;
+    const maxX = roi.w - n - 1;
+    const maxY = roi.h - n - 1;
+    if (maxX < 1 || maxY < 1) return null;
 
-    for (let x = 0; x < width; x++) {
-      const sx = x * sxRatio;
-      const x0 = Math.floor(sx);
-      const x1 = Math.min(source.width - 1, x0 + 1);
-      const fx = sx - x0;
-      const a00 = source.data[y0 * source.width + x0];
-      const a10 = source.data[y0 * source.width + x1];
-      const a01 = source.data[y1 * source.width + x0];
-      const a11 = source.data[y1 * source.width + x1];
-      const top = a00 * (1 - fx) + a10 * fx;
-      const bottom = a01 * (1 - fx) + a11 * fx;
-      out[y * width + x] = top * (1 - fy) + bottom * fy;
+    const minX = clamp(cx - radius, 1, maxX);
+    const capX = clamp(cx + radius, 1, maxX);
+    const minY = clamp(cy - radius, 1, maxY);
+    const capY = clamp(cy + radius, 1, maxY);
+    const stride = Math.max(1, Math.round(tpl.sparseIdx.length / 420));
+
+    let best = { s: -2, x: minX, y: minY };
+    for (let y = minY; y <= capY; y += coarseStep) {
+      for (let x = minX; x <= capX; x += coarseStep) {
+        const s = score(roi, tpl, x, y, stride);
+        if (s > best.s) best = { s, x, y };
+      }
+    }
+    if (best.s <= 0.05) return { score: best.s, x: best.x, y: best.y, tpl };
+
+    /* Full-resolution refinement around the coarse winner. */
+    const rx = coarseStep;
+    let fine = { s: score(roi, tpl, best.x, best.y, 1), x: best.x, y: best.y };
+    for (let y = Math.max(1, best.y - rx); y <= Math.min(maxY, best.y + rx); y++) {
+      for (let x = Math.max(1, best.x - rx); x <= Math.min(maxX, best.x + rx); x++) {
+        const s = score(roi, tpl, x, y, 1);
+        if (s > fine.s) fine = { s, x, y };
+      }
+    }
+
+    return { score: fine.s, x: fine.x, y: fine.y, tpl };
+  }
+
+  function scaleLadder(width, height) {
+    const limit = Math.min(width, height) / 2.6;
+    const sizes = new Set();
+    if (width > 1024 && height > 1024) sizes.add(96);
+    sizes.add(48);
+    sizes.add(96);
+    for (let n = 28; n <= 176; n = Math.round(n * 1.11)) sizes.add(n);
+    return [...sizes].filter(n => n >= 20 && n <= limit).sort((a, b) => a - b);
+  }
+
+  function detect(imageData) {
+    const { width, height } = imageData;
+    if (width < 40 || height < 40) return { found: false, reason: 'too-small' };
+    if (!families.size) return { found: false, reason: 'no-templates' };
+
+    /* The mark always lives in the bottom-right safe area. Searching only there
+     * is faster and removes an entire class of false positives (faces,
+     * highlights, UI chrome, text) elsewhere in the frame. */
+    const roiW = Math.min(width, Math.max(260, Math.round(width * 0.42)));
+    const roiH = Math.min(height, Math.max(260, Math.round(height * 0.42)));
+    const roi = buildRoi(imageData, width - roiW, height - roiH, roiW, roiH);
+
+    const familyIds = [...families.keys()];
+    let bestScore = 0;
+    let rejection = null;
+
+    /* Search is staged from cheapest and most constrained to broadest. Each
+     * stage is fully validated before the next one runs, so the common case
+     * (an untouched Gemini export) costs one tiny correlation pass, and the
+     * expensive sweep only happens when the cheap stages genuinely failed. */
+    const stages = [
+      () => canonicalCandidates(roi, familyIds, width, height),
+      () => scaledCandidates(roi, familyIds, width, height),
+      () => sweepCandidates(roi, familyIds, width, height)
+    ];
+
+    for (const stage of stages) {
+      const candidates = stage();
+      const top = pickBest(candidates);
+      if (top && top.score > bestScore) bestScore = top.score;
+
+      const outcome = validate(roi, candidates);
+      if (outcome.found) {
+        return {
+          found: true,
+          x: roi.x0 + outcome.candidate.x,
+          y: roi.y0 + outcome.candidate.y,
+          size: outcome.candidate.tpl.size,
+          family: outcome.candidate.tpl.familyId,
+          strength: clamp(outcome.fit.strength, MIN_STRENGTH, MAX_STRENGTH),
+          score: outcome.candidate.score,
+          residual: outcome.fit.residual.ncc,
+          template: outcome.candidate.tpl
+        };
+      }
+      if (outcome.reason !== 'no-match') rejection = outcome;
+    }
+
+    return rejection
+      ? { found: false, reason: rejection.reason, score: rejection.score, strength: rejection.strength }
+      : { found: false, reason: 'no-match', score: bestScore };
+  }
+
+  /* Stage 1 — canonical, unmodified Gemini geometry. Exact and near free. */
+  function canonicalCandidates(roi, familyIds, width, height) {
+    const layouts = width > 1024 && height > 1024
+      ? [{ n: 96, m: 64 }, { n: 48, m: 32 }, { n: 96, m: 192 }]
+      : [{ n: 48, m: 32 }, { n: 96, m: 64 }, { n: 36, m: 24 }];
+    const out = [];
+
+    for (const familyId of familyIds) {
+      for (const { n, m } of layouts) {
+        const tpl = getTemplate(familyId, n);
+        if (!tpl || n + m >= Math.min(roi.w, roi.h)) continue;
+        const hit = refine(roi, tpl, roi.w - m - n, roi.h - m - n, 5, 1);
+        if (hit) out.push(hit);
+      }
+    }
+    return out;
+  }
+
+  /* Stage 2 — uniformly resized exports. Gemini keeps margin === size * 2/3
+   * for every documented variant, so a rescaled image still satisfies
+   * position = (w - 5n/3, h - 5n/3) and the 2-D search collapses to a 1-D
+   * scan over the scale ladder. */
+  function scaledCandidates(roi, familyIds, width, height) {
+    const out = [];
+    for (const familyId of familyIds) {
+      for (const n of scaleLadder(width, height)) {
+        const tpl = getTemplate(familyId, n);
+        if (!tpl) continue;
+        const offset = Math.round(n * (1 + MARGIN_RATIO));
+        const cx = roi.w - offset;
+        const cy = roi.h - offset;
+        if (cx < 1 || cy < 1) continue;
+        const hit = refine(roi, tpl, cx, cy, Math.max(4, Math.round(n * 0.30)), 2);
+        if (hit) out.push(hit);
+      }
+    }
+    return out;
+  }
+
+  /* Stage 3 — cropped, padded, or re-composited images: sweep the whole
+   * bottom-right block at every scale. */
+  function sweepCandidates(roi, familyIds, width, height) {
+    const out = [];
+    for (const familyId of familyIds) {
+      for (const n of scaleLadder(width, height)) {
+        const tpl = getTemplate(familyId, n);
+        if (!tpl) continue;
+        const maxSpan = Math.min(roi.w, roi.h) - n - 2;
+        if (maxSpan < 2) continue;
+        const span = Math.min(Math.round(n * 6), maxSpan);
+        const cx = roi.w - n - Math.round(span / 2);
+        const cy = roi.h - n - Math.round(span / 2);
+        const hit = refine(roi, tpl, cx, cy, Math.round(span / 2), Math.max(2, Math.round(n / 8)));
+        if (hit) out.push(hit);
+      }
+    }
+    return out;
+  }
+
+  /* Validate several of the strongest candidates rather than only the top
+   * one. A slightly-wrong scale can out-score the true match on raw
+   * correlation, but it cannot survive the strength and residual gates — so
+   * the gates, not the ranking, decide what actually gets edited. */
+  function validate(roi, candidates) {
+    const shortlist = candidates
+      .filter(c => c && c.score >= MATCH_THRESHOLD)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 10);
+
+    if (!shortlist.length) return { found: false, reason: 'no-match', score: 0 };
+
+    let rejection = null;
+    let accepted = null;
+
+    for (const candidate of shortlist) {
+      const polished = polish(roi, candidate);
+      const fit = fitStrength(roi, polished.tpl, polished.x, polished.y);
+
+      if (!(fit.strength >= MIN_STRENGTH && fit.strength <= MAX_STRENGTH)) {
+        if (!rejection || polished.score > rejection.score) {
+          rejection = { found: false, reason: 'weak-fit', score: polished.score, strength: fit.strength };
+        }
+        continue;
+      }
+
+      if (Math.abs(fit.residual.ncc) > Math.abs(polished.score) * RESIDUAL_RATIO) {
+        if (!rejection || rejection.reason === 'weak-fit') {
+          rejection = { found: false, reason: 'residual', score: polished.score };
+        }
+        continue;
+      }
+
+      /* Rank survivors by how completely the sparkle structure disappeared. */
+      const quality = polished.score - Math.abs(fit.residual.ncc);
+      if (!accepted || quality > accepted.quality) {
+        accepted = { found: true, candidate: polished, fit, quality };
+      }
+    }
+
+    return accepted || rejection || { found: false, reason: 'no-match', score: 0 };
+  }
+
+  /* Sub-scale alignment. A template resampled to the wrong size lands between
+   * pixels, so nudging ±2px and re-testing neighbouring scales recovers the
+   * true geometry before the gates run. */
+  function polish(roi, candidate) {
+    let best = candidate;
+
+    for (const delta of [-2, -1, 1, 2]) {
+      const n = candidate.tpl.size + delta;
+      if (n < 20) continue;
+      const tpl = getTemplate(candidate.tpl.familyId, n);
+      if (!tpl || tpl.size === candidate.tpl.size) continue;
+      /* Keep the glyph centre fixed while the box grows or shrinks. */
+      const cx = candidate.x - Math.round(delta / 2);
+      const cy = candidate.y - Math.round(delta / 2);
+      const hit = refine(roi, tpl, cx, cy, 2, 1);
+      if (hit && hit.score > best.score) best = hit;
+    }
+
+    return best;
+  }
+
+  function pickBest(list) {
+    let best = null;
+    for (const item of list) {
+      if (!item) continue;
+      /* Prefer higher correlation; break ties toward larger templates, which
+       * carry more evidence per match. */
+      if (!best || item.score > best.score + 1e-6 ||
+        (Math.abs(item.score - best.score) <= 1e-6 && item.tpl.size > best.tpl.size)) {
+        best = item;
+      }
+    }
+    return best;
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Restoration
+   * ------------------------------------------------------------------ */
+
+  function restore(imageData, detection) {
+    if (!detection || !detection.found) return false;
+
+    const tpl = detection.template;
+    const { alpha, size: n } = tpl;
+    const { x, y, strength } = detection;
+    const { data, width, height } = imageData;
+
+    for (let row = 0; row < n; row++) {
+      const py = y + row;
+      if (py < 0 || py >= height) continue;
+
+      for (let col = 0; col < n; col++) {
+        const px = x + col;
+        if (px < 0 || px >= width) continue;
+
+        const a = Math.min(alpha[row * n + col] * strength, MAX_ALPHA);
+        if (a < MIN_ALPHA) continue;
+
+        const inv = 1 - a;
+        const o = (py * width + px) * 4;
+        for (let c = 0; c < 3; c++) {
+          const v = (data[o + c] - a * LOGO_VALUE) / inv;
+          data[o + c] = v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+        }
+      }
+    }
+    return true;
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Public pipeline
+   * ------------------------------------------------------------------ */
+
+  async function decodeImage(file) {
+    if (typeof createImageBitmap === 'function') {
+      try { return await createImageBitmap(file); } catch (_) { /* fall through */ }
+    }
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await loadBitmap(url);
+      return img;
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 0);
     }
   }
 
-  return prepareAlphaMap(width, height, out);
-}
+  /* Detection is O(template x position) and can take ~0.8s on a large clean
+   * image. Running it on the main thread would freeze scrolling and the
+   * compare slider, so it is pushed to a worker whenever one is available and
+   * falls back to inline execution otherwise. */
+  let worker = null;
+  let workerReady = null;
+  let workerJob = 0;
+  const pending = new Map();
 
-function standardWatermarkForSize(width, height) {
-  return width > 1024 && height > 1024
-    ? { logoSize: 96, margin: 64 }
-    : { logoSize: 48, margin: 32 };
-}
+  function ensureWorker() {
+    if (workerReady) return workerReady;
+    if (typeof Worker === 'undefined') return (workerReady = Promise.resolve(null));
 
-function buildCandidateSizes(width, height, mode = 'auto') {
-  // Gemini marks use a small, documented set of raster templates. Searching a
-  // handful of known sizes is both faster and safer than trying arbitrary sizes.
-  const standard = standardWatermarkForSize(width, height).logoSize;
-  return [...new Set([standard, 48, 36, 96])]
-    .filter(size => size < width && size < height)
-    .sort((a, b) => Math.abs(a - standard) - Math.abs(b - standard));
-}
+    workerReady = new Promise(resolve => {
+      let settled = false;
+      const finish = value => { if (!settled) { settled = true; resolve(value); } };
 
-function findWatermarkCandidate(imageData, options = {}) {
-  const { width, height } = imageData;
-  const sizes = buildCandidateSizes(width, height, 'auto');
-  let best = null;
+      try {
+        worker = new Worker('worker.js');
+      } catch (err) {
+        console.warn('Worker unavailable, running inline:', err);
+        return finish(null);
+      }
 
-  // The logo is generated in the lower-right safe area. Keep the search local
-  // to the known placements; a full-image search creates false positives on
-  // bright UI elements, faces, text, and highlights.
-  for (const logoSize of sizes) {
-    const margins = logoSize >= 96 ? [64, 192] : logoSize === 36 ? [96] : [32, 96];
-    for (const margin of margins) {
-      const alphaMap = getAlphaMap(logoSize, logoSize === 96 && margin === 192 ? 'new96' : 'default');
-      if (!alphaMap) continue;
-      const expectedX = width - margin - logoSize;
-      const expectedY = height - margin - logoSize;
-      if (expectedX < 0 || expectedY < 0) continue;
-      const radius = Math.max(6, Math.round(logoSize * 0.42));
-      const candidate = searchBestPosition(imageData, alphaMap, expectedX, expectedY, radius);
-      if (!best || candidate.score > best.score) best = candidate;
+      worker.onerror = () => {
+        worker = null;
+        pending.forEach(entry => entry.reject(new Error('worker-error')));
+        pending.clear();
+        finish(null);
+      };
+
+      worker.onmessage = event => {
+        const msg = event.data;
+        if (msg.type === 'ready') return finish(worker);
+        if (msg.type !== 'result') return;
+        const entry = pending.get(msg.id);
+        if (!entry) return;
+        pending.delete(msg.id);
+        entry.resolve(msg);
+      };
+
+      const templates = [];
+      families.forEach(list => list.forEach(t => templates.push({ id: t.id, size: t.size, alpha: t.alpha })));
+      worker.postMessage({ type: 'templates', templates });
+
+      /* Never let a wedged worker block the UI — fall back to inline. */
+      setTimeout(() => finish(null), 8000);
+    });
+
+    return workerReady;
+  }
+
+  async function runDetection(imageData) {
+    const active = await ensureWorker();
+
+    if (active) {
+      try {
+        const id = ++workerJob;
+        const copy = new Uint8ClampedArray(imageData.data);
+        const result = await new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          active.postMessage(
+            { type: 'process', id, width: imageData.width, height: imageData.height, buffer: copy.buffer },
+            [copy.buffer]
+          );
+        });
+        return {
+          detection: result.detection,
+          data: result.changed ? new Uint8ClampedArray(result.buffer) : null
+        };
+      } catch (err) {
+        console.warn('Worker detection failed, running inline:', err);
+      }
     }
+
+    const detection = detect(imageData);
+    const changed = detection.found ? restore(imageData, detection) : false;
+    return {
+      detection: {
+        found: detection.found,
+        reason: detection.reason || null,
+        x: detection.x || 0,
+        y: detection.y || 0,
+        size: detection.size || 0,
+        score: detection.score || 0,
+        strength: detection.strength || 0
+      },
+      data: changed ? imageData.data : null
+    };
   }
 
-  if (!best) return buildSkippedCandidate();
-  best.confidence = confidenceFromScore(best.score);
+  async function processImage(file) {
+    await loadTemplates();
+    const bitmap = await decodeImage(file);
+    const width = bitmap.naturalWidth || bitmap.width;
+    const height = bitmap.naturalHeight || bitmap.height;
 
-  // Never mutate an image on a guess. This is the important difference from
-  // the old forced fallback, which put an artificial mark into clean images.
-  if (best.confidence < 0.32) return buildSkippedCandidate(best.score);
-  return best;
-}
+    const originalCanvas = document.createElement('canvas');
+    originalCanvas.width = width;
+    originalCanvas.height = height;
+    originalCanvas.getContext('2d', { willReadFrequently: true }).drawImage(bitmap, 0, 0);
 
-function buildSkippedCandidate(score = 0) {
-  return { skipped: true, score, confidence: confidenceFromScore(score) };
-}
+    const cleanedCanvas = document.createElement('canvas');
+    cleanedCanvas.width = width;
+    cleanedCanvas.height = height;
+    const ctx = cleanedCanvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(bitmap, 0, 0);
+    if (bitmap.close) bitmap.close();
 
-function buildKnownGeometryCandidates(width, height, mode) {
-  const configs = [];
-  const key = `${width}x${height}`;
+    const imageData = ctx.getImageData(0, 0, width, height);
+    const { detection, data } = await runDetection(imageData);
 
-  if (mode === 'force36') {
-    return [{ logoSize: 36, marginRight: 96, marginBottom: 96 }]
-      .filter(config => config.logoSize < width && config.logoSize < height);
+    if (data) {
+      ctx.putImageData(new ImageData(data, width, height), 0, 0);
+    }
+
+    return { originalCanvas, cleanedCanvas, width, height, detection };
   }
 
-  if (mode === 'force48') {
-    configs.push({ logoSize: 48, marginRight: 32, marginBottom: 32 });
-    configs.push({ logoSize: 48, marginRight: 96, marginBottom: 96 });
-    return configs.filter(config => config.logoSize < width && config.logoSize < height);
+  /* ------------------------------------------------------------------ *
+   * Export helpers
+   * ------------------------------------------------------------------ */
+
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes)) return '—';
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / 1048576).toFixed(2) + ' MB';
   }
 
-  if (mode !== 'force96') {
-    configs.push({ logoSize: 36, marginRight: 96, marginBottom: 96 });
-    configs.push({ logoSize: 48, marginRight: 96, marginBottom: 96 });
+  async function canvasToBlob(canvas, format, quality) {
+    if (format === 'pdf') return canvasToPdfBlob(canvas, quality);
+    return rasterCanvasToBlob(canvas, format, quality);
   }
 
-  configs.push({ logoSize: 96, marginRight: 64, marginBottom: 64 });
-  configs.push({ logoSize: 96, marginRight: 192, marginBottom: 192, variant: 'new96' });
+  function rasterCanvasToBlob(canvas, format, quality) {
+    const target = format === 'jpeg' ? flattenCanvas(canvas) : canvas;
+    const mime = format === 'jpeg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
+    const q = format === 'png' ? undefined : clamp(quality || 0.92, 0.4, 1);
 
-  if (key === '1408x768') configs.push({ logoSize: 46, marginRight: 32, marginBottom: 32, exact: true });
-  if (key === '2816x1536') configs.push({ logoSize: 96, marginRight: 192, marginBottom: 192, variant: 'new96', exact: true });
+    return new Promise(resolve => {
+      target.toBlob(blob => {
+        if (blob && (format !== 'webp' || blob.type === 'image/webp')) resolve(blob);
+        else if (format === 'webp') rasterCanvasToBlob(canvas, 'jpeg', q).then(resolve);
+        else target.toBlob(fallback => resolve(fallback), 'image/png');
+      }, mime, q);
+    });
+  }
 
-  return configs.filter(config => config.logoSize < width && config.logoSize < height);
-}
+  function flattenCanvas(canvas) {
+    const flat = document.createElement('canvas');
+    flat.width = canvas.width;
+    flat.height = canvas.height;
+    const ctx = flat.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, flat.width, flat.height);
+    ctx.drawImage(canvas, 0, 0);
+    return flat;
+  }
 
-function buildFallbackCandidate(width, height, score) {
-  const fallback = standardWatermarkForSize(width, height);
-  const alphaMap = getAlphaMap(fallback.logoSize);
-  return {
-    x: Math.max(0, width - fallback.margin - fallback.logoSize),
-    y: Math.max(0, height - fallback.margin - fallback.logoSize),
-    logoSize: fallback.logoSize,
-    margin: fallback.margin,
-    alphaMap,
-    score,
-    confidence: 0.35,
-    fallback: true
+  async function canvasToPdfBlob(canvas, quality) {
+    const flat = flattenCanvas(canvas);
+    const jpeg = await rasterCanvasToBlob(flat, 'jpeg', clamp(quality || 0.92, 0.4, 1));
+    const bytes = new Uint8Array(await jpeg.arrayBuffer());
+    const pageW = Math.max(1, +(flat.width * 0.75).toFixed(2));
+    const pageH = Math.max(1, +(flat.height * 0.75).toFixed(2));
+    const encoder = new TextEncoder();
+    const parts = [];
+    const offsets = [0];
+    let length = 0;
+
+    const add = part => {
+      parts.push(part);
+      length += typeof part === 'string' ? encoder.encode(part).length : part.byteLength;
+    };
+    const object = (id, body) => {
+      offsets[id] = length;
+      add(`${id} 0 obj\n${body}\nendobj\n`);
+    };
+
+    add('%PDF-1.4\n%\xFF\xFF\xFF\xFF\n');
+    object(1, '<< /Type /Catalog /Pages 2 0 R >>');
+    object(2, '<< /Type /Pages /Count 1 /Kids [3 0 R] >>');
+    object(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>`);
+
+    offsets[4] = length;
+    add(`4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${flat.width} /Height ${flat.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${bytes.byteLength} >>\nstream\n`);
+    add(bytes);
+    add('\nendstream\nendobj\n');
+
+    const content = `q\n${pageW} 0 0 ${pageH} 0 0 cm\n/Im0 Do\nQ`;
+    object(5, `<< /Length ${encoder.encode(content).length} >>\nstream\n${content}\nendstream`);
+
+    const xref = length;
+    add('xref\n0 6\n0000000000 65535 f \n');
+    for (let i = 1; i <= 5; i++) add(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
+    add(`trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
+
+    return new Blob(parts, { type: 'application/pdf' });
+  }
+
+  function clamp(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+  }
+
+  global.GeminiEngine = { processImage, loadTemplates, canvasToBlob, formatBytes };
+  global.processImage = processImage;
+  global.canvasToBlob = canvasToBlob;
+  global.formatBytes = formatBytes;
+
+  /* Headless hook used by scripts/engine-test.mjs. Exposes the pure detection
+   * core so the accept/reject gates can be regression tested without a DOM. */
+  global.__geminiEngineInternals = {
+    registerTemplate(id, size, alpha) {
+      if (!families.has(id)) families.set(id, []);
+      families.get(id).push({ id, size, alpha });
+      families.get(id).sort((a, b) => a.size - b.size);
+      templateCache.clear();
+    },
+    reset() { families.clear(); templateCache.clear(); },
+    getTemplate,
+    detect,
+    restore,
+    constants: { MATCH_THRESHOLD, MIN_STRENGTH, MAX_STRENGTH, RESIDUAL_RATIO, MAX_ALPHA, LOGO_VALUE }
   };
-}
-
-function searchBottomRightRegion(imageData, sizes, mode) {
-  const { width, height } = imageData;
-  let best = null;
-
-  for (const logoSize of sizes) {
-    const variants = logoSize === 96 ? ['default', 'new96'] : ['default'];
-
-    for (const variant of variants) {
-      const alphaMap = getAlphaMap(logoSize, variant);
-      if (!alphaMap) continue;
-
-      const maxX = width - alphaMap.width;
-      const maxY = height - alphaMap.height;
-      const minX = mode === 'deep' ? Math.max(0, width - Math.max(Math.round(width * 0.34), alphaMap.width * 6)) : Math.max(0, maxX - alphaMap.width * 3);
-      const minY = mode === 'deep' ? Math.max(0, height - Math.max(Math.round(height * 0.34), alphaMap.height * 6)) : Math.max(0, maxY - alphaMap.height * 3);
-      const coarseStep = Math.max(4, Math.round(alphaMap.width / (mode === 'deep' ? 4 : 6)));
-      const seeds = [];
-
-      for (let y = minY; y <= maxY; y += coarseStep) {
-        for (let x = minX; x <= maxX; x += coarseStep) {
-          seeds.push({ x, y, score: scoreCandidate(imageData, alphaMap, x, y, true) });
-        }
-      }
-
-      seeds.sort((a, b) => b.score - a.score);
-
-      for (const seed of seeds.slice(0, 7)) {
-        const radius = Math.max(3, Math.round(coarseStep * 1.5));
-        const candidate = refineSeed(imageData, alphaMap, seed.x, seed.y, radius, minX, maxX, minY, maxY);
-        candidate.variant = variant;
-        if (!best || candidate.score > best.score) best = candidate;
-      }
-    }
-  }
-
-  return best;
-}
-
-function refineSeed(imageData, alphaMap, seedX, seedY, radius, minX, maxX, minY, maxY) {
-  let best = { x: seedX, y: seedY, score: scoreCandidate(imageData, alphaMap, seedX, seedY, false) };
-
-  for (let y = Math.max(minY, seedY - radius); y <= Math.min(maxY, seedY + radius); y++) {
-    for (let x = Math.max(minX, seedX - radius); x <= Math.min(maxX, seedX + radius); x++) {
-      const score = scoreCandidate(imageData, alphaMap, x, y, false);
-      if (score > best.score) best = { x, y, score };
-    }
-  }
-
-  const { width, height } = imageData;
-  const margin = Math.round((width - best.x - alphaMap.width + height - best.y - alphaMap.height) / 2);
-  return { ...best, alphaMap, logoSize: alphaMap.width, margin };
-}
-
-function searchBestPosition(imageData, alphaMap, expectedX, expectedY, radius) {
-  const { width, height } = imageData;
-  const maxX = width - alphaMap.width;
-  const maxY = height - alphaMap.height;
-  const minX = clamp(expectedX - radius, 0, maxX);
-  const maxSearchX = clamp(expectedX + radius, 0, maxX);
-  const minY = clamp(expectedY - radius, 0, maxY);
-  const maxSearchY = clamp(expectedY + radius, 0, maxY);
-  const step = alphaMap.width >= 96 ? 4 : alphaMap.width >= 64 ? 3 : 2;
-  const coarse = [];
-
-  for (let y = minY; y <= maxSearchY; y += step) {
-    for (let x = minX; x <= maxSearchX; x += step) {
-      coarse.push({ x, y, score: scoreCandidate(imageData, alphaMap, x, y, true) });
-    }
-  }
-
-  coarse.sort((a, b) => b.score - a.score);
-  let best = coarse[0] || { x: expectedX, y: expectedY, score: -1 };
-
-  for (const seed of coarse.slice(0, 5)) {
-    for (let y = Math.max(minY, seed.y - step); y <= Math.min(maxSearchY, seed.y + step); y++) {
-      for (let x = Math.max(minX, seed.x - step); x <= Math.min(maxSearchX, seed.x + step); x++) {
-        const score = scoreCandidate(imageData, alphaMap, x, y, false);
-        if (score > best.score) best = { x, y, score };
-      }
-    }
-  }
-
-  const margin = Math.round((width - best.x - alphaMap.width + height - best.y - alphaMap.height) / 2);
-  return { ...best, alphaMap, logoSize: alphaMap.width, margin };
-}
-
-function scoreCandidate(imageData, alphaMap, x, y, coarse) {
-  const src = imageData.data;
-  const width = imageData.width;
-  const step = coarse ? (alphaMap.width >= 96 ? 4 : alphaMap.width >= 64 ? 3 : 2) : 1;
-  let n = 0;
-  let sumA = 0;
-  let sumY = 0;
-  let sumAA = 0;
-  let sumYY = 0;
-  let sumAY = 0;
-  let strongN = 0;
-  let validN = 0;
-  let strongSignal = 0;
-  let strongWeight = 0;
-  let bgSignal = 0;
-  let bgN = 0;
-
-  for (let row = 0; row < alphaMap.height; row += step) {
-    const srcRow = (y + row) * width;
-    const alphaRow = row * alphaMap.width;
-
-    for (let col = 0; col < alphaMap.width; col += step) {
-      const rawAlpha = alphaMap.data[alphaRow + col];
-      const alpha = Math.max(0, rawAlpha - ALPHA_NOISE_FLOOR);
-      const idx = (srcRow + x + col) * 4;
-      const r = src[idx];
-      const g = src[idx + 1];
-      const b = src[idx + 2];
-      const max = Math.max(r, g, b);
-      const min = Math.min(r, g, b);
-      const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
-      const whitenedSignal = luminance + (255 - (max - min)) * 0.12;
-
-      n++;
-      sumA += alpha;
-      sumY += whitenedSignal;
-      sumAA += alpha * alpha;
-      sumYY += whitenedSignal * whitenedSignal;
-      sumAY += alpha * whitenedSignal;
-
-      if (alpha > 0.05) {
-        strongN++;
-        strongSignal += luminance * alpha;
-        strongWeight += alpha;
-        if (min >= rawAlpha * LOGO_VALUE - 46) validN++;
-      } else if (alpha < 0.001) {
-        bgSignal += luminance;
-        bgN++;
-      }
-    }
-  }
-
-  if (n < 8) return -1;
-
-  const cov = sumAY - (sumA * sumY) / n;
-  const varA = sumAA - (sumA * sumA) / n;
-  const varY = sumYY - (sumY * sumY) / n;
-  const corr = varA > 1e-8 && varY > 1e-4 ? cov / Math.sqrt(varA * varY) : 0;
-  const highAvg = strongWeight ? strongSignal / strongWeight : 0;
-  const bgAvg = bgN ? bgSignal / bgN : highAvg;
-  const lift = (highAvg - bgAvg) / 255;
-  const validity = strongN ? validN / strongN : 0.75;
-
-  return corr * 0.72 + clamp(lift * 1.25, -0.35, 0.35) + (validity - 0.7) * 0.18;
-}
-
-function confidenceFromScore(score) {
-  return clamp((score + 0.02) / 0.42, 0.08, 0.99);
-}
-
-function removeWatermarkFromImageData(imageData, candidate, options = {}) {
-  if (!candidate || candidate.skipped || !candidate.alphaMap) return;
-
-  const { alphaMap, x, y } = candidate;
-  const data = imageData.data;
-  const width = imageData.width;
-  const source = new Uint8ClampedArray(data);
-  const strength = options.cleanup === 'soft' ? 0.95 : options.cleanup === 'strong' ? 1.08 : 1;
-
-  for (let row = 0; row < alphaMap.height; row++) {
-    for (let col = 0; col < alphaMap.width; col++) {
-      const px = x + col;
-      const py = y + row;
-      if (px < 0 || py < 0 || px >= imageData.width || py >= imageData.height) continue;
-
-      const alphaIdx = row * alphaMap.width + col;
-      const rawAlpha = alphaMap.data[alphaIdx];
-      const signalAlpha = Math.max(0, rawAlpha - ALPHA_NOISE_FLOOR);
-      if (signalAlpha < ALPHA_THRESHOLD) continue;
-
-      const alpha = Math.min(rawAlpha * strength, MAX_ALPHA);
-      const oneMinusAlpha = 1 - alpha;
-      const imgIdx = (py * width + px) * 4;
-
-      for (let c = 0; c < 3; c++) {
-        const watermarked = source[imgIdx + c];
-        const restored = (watermarked - alpha * LOGO_VALUE) / oneMinusAlpha;
-        data[imgIdx + c] = clamp(Math.round(restored), 0, 255);
-      }
-    }
-  }
-
-  // Do not blur or hallucinate pixels around the mark. Exact reverse alpha
-  // compositing preserves the source image and is safer than post-processing.
-}
-
-function refineRestoredPatch(imageData, originalData, candidate, cleanupMode) {
-  const { alphaMap, x, y } = candidate;
-  const data = imageData.data;
-  const width = imageData.width;
-  const height = imageData.height;
-  const restored = new Uint8ClampedArray(data);
-  const cleanupScale = cleanupMode === 'strong' ? 1.55 : cleanupMode === 'soft' ? 0.65 : 1;
-
-  for (let row = 1; row < alphaMap.height - 1; row++) {
-    for (let col = 1; col < alphaMap.width - 1; col++) {
-      const rawAlpha = alphaMap.data[row * alphaMap.width + col];
-      if (rawAlpha < 0.075) continue;
-
-      const px = x + col;
-      const py = y + row;
-      if (px <= 0 || py <= 0 || px >= width - 1 || py >= height - 1) continue;
-
-      const blend = Math.min(0.24, rawAlpha * 0.14 * cleanupScale);
-      if (blend <= 0) continue;
-
-      const idx = (py * width + px) * 4;
-      for (let c = 0; c < 3; c++) {
-        let sum = 0;
-        let weight = 0;
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dx = -1; dx <= 1; dx++) {
-            const nAlpha = alphaMap.data[(row + dy) * alphaMap.width + col + dx];
-            const nIdx = ((py + dy) * width + px + dx) * 4 + c;
-            const w = (dx === 0 && dy === 0 ? 1 : 1.35) * (1.15 - Math.min(1, nAlpha));
-            sum += restored[nIdx] * w;
-            weight += w;
-          }
-        }
-        const smoothed = sum / weight;
-        const corrected = restored[idx + c] * (1 - blend) + smoothed * blend;
-        data[idx + c] = corrected <= originalData[idx + c] + 3
-          ? Math.round(corrected)
-          : restored[idx + c];
-      }
-    }
-  }
-}
-
-function enhanceImageData(imageData, mode) {
-  if (mode === 'none') return;
-
-  const data = imageData.data;
-  const source = new Uint8ClampedArray(data);
-  const width = imageData.width;
-  const height = imageData.height;
-  const amount = mode === 'crisp' ? 0.28 : -0.16;
-
-  for (let y = 1; y < height - 1; y++) {
-    for (let x = 1; x < width - 1; x++) {
-      const idx = (y * width + x) * 4;
-      for (let c = 0; c < 3; c++) {
-        const center = source[idx + c];
-        const avg = (
-          source[((y - 1) * width + x) * 4 + c] +
-          source[((y + 1) * width + x) * 4 + c] +
-          source[(y * width + x - 1) * 4 + c] +
-          source[(y * width + x + 1) * 4 + c]
-        ) / 4;
-        data[idx + c] = clamp(Math.round(center + (center - avg) * amount), 0, 255);
-      }
-    }
-  }
-}
-
-async function processImage(file, options = {}) {
-  await loadAlphaMaps();
-
-  const img = new Image();
-  const url = URL.createObjectURL(file);
-  img.src = url;
-  await new Promise((resolve, reject) => {
-    img.onload = resolve;
-    img.onerror = reject;
-  });
-
-  const originalCanvas = document.createElement('canvas');
-  originalCanvas.width = img.naturalWidth || img.width;
-  originalCanvas.height = img.naturalHeight || img.height;
-  const origCtx = originalCanvas.getContext('2d', { willReadFrequently: true });
-  origCtx.drawImage(img, 0, 0);
-
-  const cleanedCanvas = document.createElement('canvas');
-  cleanedCanvas.width = originalCanvas.width;
-  cleanedCanvas.height = originalCanvas.height;
-  const cleanedCtx = cleanedCanvas.getContext('2d', { willReadFrequently: true });
-  cleanedCtx.drawImage(originalCanvas, 0, 0);
-
-  const imageData = cleanedCtx.getImageData(0, 0, cleanedCanvas.width, cleanedCanvas.height);
-  const detection = findWatermarkCandidate(imageData, options);
-  removeWatermarkFromImageData(imageData, detection, options);
-  enhanceImageData(imageData, options.enhance || 'none');
-  cleanedCtx.putImageData(imageData, 0, 0);
-
-  URL.revokeObjectURL(url);
-
-  return { originalCanvas, cleanedCanvas, width: originalCanvas.width, height: originalCanvas.height, detection };
-}
-
-function formatBytes(bytes) {
-  if (!Number.isFinite(bytes)) return '—';
-  if (bytes < 1024) return bytes + ' B';
-  if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
-  return (bytes / 1048576).toFixed(2) + ' MB';
-}
-
-async function canvasToBlob(canvas, format, quality) {
-  if (format === 'pdf') return canvasToPdfBlob(canvas, quality);
-  return rasterCanvasToBlob(canvas, format, quality);
-}
-
-async function rasterCanvasToBlob(canvas, format, quality) {
-  const targetCanvas = format === 'jpeg' ? flattenCanvas(canvas) : canvas;
-  const mimeType = format === 'jpeg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
-  const q = format === 'png' ? undefined : clamp(quality || 0.92, 0.4, 1);
-
-  return new Promise(resolve => {
-    targetCanvas.toBlob(blob => {
-      if (blob && (format !== 'webp' || blob.type === 'image/webp')) {
-        resolve(blob);
-      } else if (format === 'webp') {
-        rasterCanvasToBlob(canvas, 'jpeg', q).then(resolve);
-      } else {
-        targetCanvas.toBlob(fallback => resolve(fallback), 'image/png');
-      }
-    }, mimeType, q);
-  });
-}
-
-function flattenCanvas(canvas) {
-  const flat = document.createElement('canvas');
-  flat.width = canvas.width;
-  flat.height = canvas.height;
-  const ctx = flat.getContext('2d');
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, flat.width, flat.height);
-  ctx.drawImage(canvas, 0, 0);
-  return flat;
-}
-
-async function canvasToPdfBlob(canvas, quality) {
-  const flat = flattenCanvas(canvas);
-  const jpegBlob = await rasterCanvasToBlob(flat, 'jpeg', clamp(quality || 0.92, 0.4, 1));
-  const imageBytes = new Uint8Array(await jpegBlob.arrayBuffer());
-  const pageW = Math.max(1, +(flat.width * 0.75).toFixed(2));
-  const pageH = Math.max(1, +(flat.height * 0.75).toFixed(2));
-  const encoder = new TextEncoder();
-  const parts = [];
-  const offsets = [0];
-  let length = 0;
-
-  function add(part) {
-    parts.push(part);
-    length += typeof part === 'string' ? encoder.encode(part).length : part.byteLength;
-  }
-
-  function object(id, body) {
-    offsets[id] = length;
-    add(`${id} 0 obj\n${body}\nendobj\n`);
-  }
-
-  add('%PDF-1.4\n%\xFF\xFF\xFF\xFF\n');
-  object(1, '<< /Type /Catalog /Pages 2 0 R >>');
-  object(2, '<< /Type /Pages /Count 1 /Kids [3 0 R] >>');
-  object(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>`);
-
-  offsets[4] = length;
-  add(`4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${flat.width} /Height ${flat.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${imageBytes.byteLength} >>\nstream\n`);
-  add(imageBytes);
-  add('\nendstream\nendobj\n');
-
-  const content = `q\n${pageW} 0 0 ${pageH} 0 0 cm\n/Im0 Do\nQ`;
-  object(5, `<< /Length ${encoder.encode(content).length} >>\nstream\n${content}\nendstream`);
-
-  const xrefOffset = length;
-  add(`xref\n0 6\n0000000000 65535 f \n`);
-  for (let i = 1; i <= 5; i++) add(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
-  add(`trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`);
-
-  return new Blob(parts, { type: 'application/pdf' });
-}
-
-function clamp(value, min, max) {
-  return Math.max(min, Math.min(max, value));
-}
+})(typeof window !== 'undefined' ? window : globalThis);
